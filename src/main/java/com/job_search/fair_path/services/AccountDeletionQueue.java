@@ -63,6 +63,7 @@ public class AccountDeletionQueue {
         jdbc.update("DELETE FROM saved_jobs WHERE user_id = ?", task.owner());
         jdbc.update("DELETE FROM usage_record WHERE user_id = ?", task.owner());
         jdbc.update("DELETE FROM resume WHERE user_id = ?", task.owner());
+        // The delivery table references users with ON DELETE CASCADE.
         jdbc.update("DELETE FROM users WHERE id = ?", task.owner());
     }
 

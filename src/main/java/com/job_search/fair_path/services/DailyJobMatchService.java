@@ -156,7 +156,8 @@ public class DailyJobMatchService {
     }
 
     private void deliver(DeliveryKey key, Attempt attempt) {
-        // Serialize handoff to SMTP with preference changes and account deletion.
+        // Hold the user lock through SMTP so opt-out and account deletion serialize with handoff.
+        // A preference change or deletion for this user may wait for the mail connection timeouts.
         var recipient = jdbc.query("""
                 SELECT email, first_name, username, daily_job_match_enabled_at
                 FROM users WHERE id = ? AND enabled AND daily_job_match_enabled
