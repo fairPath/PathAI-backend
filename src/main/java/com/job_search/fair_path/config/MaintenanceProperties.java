@@ -8,8 +8,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 /** Shared maintenance scheduler and stranded-work sweep (fairpath.maintenance.*). */
 @ConfigurationProperties("fairpath.maintenance")
 public record MaintenanceProperties(
-        /** One thread per scheduled job: the sweep and account deletion. */
-        @DefaultValue("2") int schedulerThreads,
+        /** One thread per scheduled job: the sweep, account deletion and Daily Job Match. */
+        @DefaultValue("3") int schedulerThreads,
         /** Fixed delay between sweeps. */
         @DefaultValue("1m") Duration sweepInterval) {
 }

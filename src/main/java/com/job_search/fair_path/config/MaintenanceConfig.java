@@ -9,7 +9,7 @@ import org.springframework.util.Assert;
 /**
  * The scheduler every @Scheduled job names. It is neither AI pool, so it still
  * runs when both are saturated, and it has one thread per job so a slow job
- * (a deletion blocked on S3) never delays another (the sweep).
+ * (a deletion blocked on S3, an email blocked on SMTP) never delays another (the sweep).
  */
 @Configuration
 @EnableConfigurationProperties({ MaintenanceProperties.class, ComparisonProperties.class })
