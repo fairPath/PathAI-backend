@@ -118,6 +118,10 @@ class AccountDeletionTest extends IntegrationTestBase {
                     removed.addAll(request.delete().objects().stream().map(ObjectIdentifier::key).toList());
                     return DeleteObjectsResponse.builder().build();
                 });
+        jdbc.update("""
+                INSERT INTO daily_job_match_delivery (user_id, delivery_date, kind, available_at, expires_at)
+                VALUES (?, CURRENT_DATE, 'IMMEDIATE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '1 hour')
+                """, owner.getId());
         doThrow(new jakarta.mail.MessagingException("synthetic mail failure"))
                 .when(mail).sendDeletionStarted(EMAIL);
 
@@ -137,6 +141,8 @@ class AccountDeletionTest extends IntegrationTestBase {
             assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table + " WHERE " + ownerColumn + " = ?",
                     Long.class, owner.getId())).as(table).isZero();
         }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_delivery WHERE user_id = ?",
+                Long.class, owner.getId())).isZero();
         assertThat(users.findById(owner.getId())).isEmpty();
         assertThat(deletion.status(token)).isEqualTo("missing");
     }

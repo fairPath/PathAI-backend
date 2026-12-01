@@ -244,3 +244,40 @@ Presigned PUTs use this signed condition so an upload cannot recreate the résum
 after its object has been deleted. Before enabling deletion, retire older
 backend instances that issued unconditional PUT URLs and let their active URLs
 and accepted transfers drain. This feature assumes an unversioned résumé bucket.
+
+
+### 2026-11-28: Daily Job Match
+
+Provision these objects manually in Supabase before deploying the preference endpoints.
+The integration tests apply the same DDL only to disposable PostgreSQL. The foreign key
+deletes delivery history when its user is deleted.
+
+```sql
+ALTER TABLE public.users
+    ADD COLUMN IF NOT EXISTS daily_job_match_enabled boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS daily_job_match_enabled_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
+    user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    delivery_date date NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('IMMEDIATE', 'SCHEDULED')),
+    available_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    status text NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'SENT', 'FAILED', 'CANCELED')),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    PRIMARY KEY (user_id, delivery_date, kind)
+);
+
+CREATE INDEX IF NOT EXISTS daily_job_match_delivery_pending_idx
+    ON public.daily_job_match_delivery (available_at)
+    WHERE status = 'PENDING';
+
+ALTER TABLE public.daily_job_match_delivery ENABLE ROW LEVEL SECURITY;
+```
+
+Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
+to shared Supabase. Enable it on the deployment responsible for sending mail and set
+`env` to the public frontend origin so email links open the deployed Settings page.
+Move the poller onto `maintenanceScheduler` when [planning #59](https://github.com/fairPath/fairPath-planning/issues/59)
+introduces the shared scheduler.
