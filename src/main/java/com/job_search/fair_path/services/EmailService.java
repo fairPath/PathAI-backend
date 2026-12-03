@@ -1,5 +1,9 @@
 package com.job_search.fair_path.services;
 
+import java.text.NumberFormat;
+import java.util.List;
+import java.util.Locale;
+
 import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,21 +22,65 @@ public class EmailService {
     @org.springframework.beans.factory.annotation.Value("${spring.mail.username}")
     private String sender;
 
-    public void sendDailyJobMatch(String to, String name, String settingsUrl) throws MessagingException {
+    public void sendDailyJobMatchConfirmation(String to, String name, String settingsUrl,
+            DailyMatchCriteria criteria) throws MessagingException {
+        sendDailyJobMatch(to, "Daily Job Match is on", """
+                <p>Hi %s,</p>
+                <p>Your first digest runs at the next 9:00 a.m. Eastern send.</p>
+                <p>Minimum salary: %s</p>
+                <p>Location: %s</p>
+                %s
+                """.formatted(escape(name),
+                criteria.salary().isEmpty() ? "Any" : escape(criteria.salary()),
+                criteria.location().isEmpty() ? "Any" : escape(criteria.location()) + " within " + criteria.radiusMiles() + " miles",
+                settingsLink(settingsUrl)));
+    }
+
+    public void sendDailyJobMatchDigest(String to, String name, String settingsUrl,
+            List<DailyMatchInventory.Match> matches) throws MessagingException {
+        StringBuilder body = new StringBuilder("<p>Hi ").append(escape(name)).append(",</p>");
+        if (matches.isEmpty()) {
+            body.append("<p>No matching jobs found today.</p>");
+        } else {
+            body.append("<p>Here are today's job matches.</p><ul>");
+            var currency = NumberFormat.getCurrencyInstance(Locale.US);
+            currency.setMaximumFractionDigits(0);
+            for (var job : matches) {
+                body.append("<li><strong>").append(escape(job.title())).append("</strong> · ")
+                        .append(escape(job.company())).append(" · ").append(escape(job.location()));
+                if (job.salaryMin() != null || job.salaryMax() != null) {
+                    body.append(" · ");
+                    if (job.salaryMin() != null) body.append(currency.format(job.salaryMin()));
+                    if (job.salaryMin() != null && job.salaryMax() != null) body.append("–");
+                    if (job.salaryMax() != null) body.append(currency.format(job.salaryMax()));
+                }
+                body.append(" · Fit: ").append(job.score()).append("/100 · <a href='")
+                        .append(escape(job.url())).append("'>View job</a><br>")
+                        .append("<a href='https://www.adzuna.com/' style='display:inline-block;width:116px;height:23px'>Adzuna</a></li>");
+            }
+            body.append("</ul>");
+        }
+        String searchUrl = settingsUrl.substring(0, settingsUrl.lastIndexOf('/')) + "/search-results";
+        body.append("<p><a href='").append(escape(searchUrl)).append("'>Search more jobs on FairPath</a></p>")
+                .append(settingsLink(settingsUrl));
+        sendDailyJobMatch(to, "Daily Job Match", body.toString());
+    }
+
+    private String settingsLink(String settingsUrl) {
+        return "<p><a href='" + escape(settingsUrl) + "'>Manage Daily Job Match</a></p>";
+    }
+
+    private String escape(String value) {
+        return HtmlUtils.htmlEscape(value);
+    }
+
+    private void sendDailyJobMatch(String to, String subject, String content) throws MessagingException {
         MimeMessage message = emailSender.createMimeMessage();
         MimeMessageHelper helper = new MimeMessageHelper(message, "UTF-8");
         helper.setFrom(sender);
         helper.setTo(to);
-        helper.setSubject("[Demo] Daily Job Match");
-        helper.setText("""
-                <p>Hi %s,</p>
-                <p>Here are two sample jobs for your FairPath demo. These listings are examples and were not selected for you.</p>
-                <ul>
-                    <li>Backend Engineer at Example Software</li>
-                    <li>Data Analyst at Example Insights</li>
-                </ul>
-                <p><a href="%s">Manage Daily Job Match</a></p>
-                """.formatted(HtmlUtils.htmlEscape(name), HtmlUtils.htmlEscape(settingsUrl)), true);
+        helper.setSubject(subject);
+        helper.setText(content, true);
         emailSender.send(message);
     }
 

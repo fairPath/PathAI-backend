@@ -4,6 +4,7 @@ import com.job_search.fair_path.exceptions.ComparisonFailure;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
@@ -50,17 +51,21 @@ public class JobComparisonClient {
     }
 
     public Result compare(JobComparisonQueue.Task task) {
+        return compare(task.requestId(), task.jobId(), task.s3Key(), task.description());
+    }
+
+    public Result compare(UUID requestId, String jobId, String s3Key, String description) {
         try {
             String body = aiServiceRestClient.post()
                     .uri("/job-comparison")
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(Map.of("correlation_id", task.requestId().toString(),
-                            "job_id", task.jobId(), "s3_key", task.s3Key(),
-                            "job_description", task.description()))
+                    .body(Map.of("correlation_id", requestId.toString(),
+                            "job_id", jobId, "s3_key", s3Key,
+                            "job_description", description))
                     .retrieve()
                     .body(String.class);
             var json = mapper.readTree(body == null ? "" : body);
-            if (json == null || !task.requestId().toString().equals(json.path("correlation_id").asText()))
+            if (json == null || !requestId.toString().equals(json.path("correlation_id").asText()))
                 return null;
             Result result = mapper.readerFor(Result.class)
                     .without(com.fasterxml.jackson.databind.DeserializationFeature.ACCEPT_FLOAT_AS_INT)
@@ -70,7 +75,7 @@ public class JobComparisonClient {
         } catch (ComparisonFailure error) {
             throw error;
         } catch (Exception error) {
-            throw AiServiceErrors.comparisonFailure(error, task.requestId());
+            throw AiServiceErrors.comparisonFailure(error, requestId);
         }
     }
 
