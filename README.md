@@ -284,8 +284,8 @@ Changing the list starts a new catalog scope.
 Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
 to shared Supabase. Enable it on the deployment responsible for sending mail and set
 `env` to the public frontend origin so email links open the deployed Settings page.
-Move the poller onto `maintenanceScheduler` when [planning #59](https://github.com/fairPath/fairPath-planning/issues/59)
-introduces the shared scheduler.
+The poller runs on the shared `maintenanceScheduler` with its own thread, so a slow SMTP
+send does not delay the sweep or account deletion.
 
 #### 2026-12-09: Catalog-triggered Daily Job Match (backend PR #46)
 

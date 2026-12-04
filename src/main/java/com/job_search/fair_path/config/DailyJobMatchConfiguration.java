@@ -26,8 +26,7 @@ public class DailyJobMatchConfiguration {
         this.workers = workers;
     }
 
-    // Move to maintenanceScheduler when fairPath-planning #59 introduces it.
-    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = "dailyJobMatchScheduler")
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfig.SCHEDULER)
     public void poll() {
         service.expirePendingDeliveries();
         try {
@@ -60,13 +59,5 @@ public class DailyJobMatchConfiguration {
         executor.setQueueCapacity(0);
         executor.setThreadNamePrefix("daily-job-match-worker-");
         return executor;
-    }
-
-    @Bean
-    ThreadPoolTaskScheduler dailyJobMatchScheduler() {
-        var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("daily-job-match-");
-        return scheduler;
     }
 }
