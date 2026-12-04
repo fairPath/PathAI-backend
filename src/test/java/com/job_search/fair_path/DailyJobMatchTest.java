@@ -45,6 +45,36 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
+    void unresolvedLocationDoesNotReplaceSavedCriteria() {
+        var subscriber = user("unresolved-location");
+        doThrow(new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY))
+                .when(inventory).validateLocation("No such city");
+        assertThatThrownBy(() -> service.saveCriteria(subscriber.getId(),
+                new DailyMatchCriteria("", "No such city", 25)))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        assertThat(service.criteria(subscriber.getId()).orElseThrow().salary()).isEqualTo("$60k+");
+    }
+
+    @Test
+    void retriesAnUnavailableCatalogBeforeItsDeliveryExpires() {
+        at("2026-11-28T12:00:00Z");
+        var subscriber = user("catalog-retry");
+        service.setEnabled(subscriber.getId(), true);
+        service.poll();
+
+        when(inventory.rank(eq(subscriber.getId()), anyString(), any()))
+                .thenReturn(Optional.empty()).thenReturn(Optional.of(List.of()));
+        at("2026-11-28T15:35:00Z");
+        service.poll();
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
+
+        at("2026-11-28T15:51:00Z");
+        service.poll();
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("SENT");
+    }
+
+    @Test
     void rejectsEmptyPreferencesAndRequiresSavedCriteriaToSubscribe() {
         var user = user("no-filters");
         jdbc.update("DELETE FROM daily_job_match_criteria WHERE user_id = ?", user.getId());
@@ -98,7 +128,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), true);
         service.setEnabled(user.getId(), false);
 
-        at("2026-11-28T14:30:00Z");
+        at("2026-11-28T15:45:00Z");
         service.poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("CANCELED");
@@ -107,14 +137,14 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
-    void scheduledCatchUpExcludesUsersWhoEnabledAfterNineEastern() {
+    void scheduledCatchUpExcludesUsersWhoEnabledAfterScheduledTime() {
         at("2026-11-28T12:00:00Z");
         var early = user("early");
         var late = user("late");
         service.setEnabled(early.getId(), true);
         service.poll();
 
-        at("2026-11-28T14:30:00Z");
+        at("2026-11-28T15:45:00Z");
         service.setEnabled(late.getId(), true);
         service.poll();
 
@@ -147,12 +177,12 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
-    void expiredRowsFailAndScheduledCatchUpStopsAtTenEastern() {
+    void expiredRowsFailAndScheduledCatchUpStopsAtDeliveryCutoff() {
         at("2026-11-28T12:00:00Z");
         var user = user("expired");
         service.setEnabled(user.getId(), true);
 
-        at("2026-11-28T15:01:00Z");
+        at("2026-11-28T16:31:00Z");
         service.poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("FAILED");
@@ -180,7 +210,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
             return null;
         }).when(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
 
-        at("2026-11-28T14:15:00Z");
+        at("2026-11-28T15:45:00Z");
         service.poll();
 
         var order = inOrder(mail);

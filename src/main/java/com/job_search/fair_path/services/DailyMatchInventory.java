@@ -40,10 +40,12 @@ public class DailyMatchInventory {
     private final AiRequestExecution execution;
     private final Clock clock;
     private final Duration freshness;
-    private final Duration refreshOverlap;
+    private final boolean periodicFullRefreshEnabled;
     private final Duration fullRefreshInterval;
+    private final int olderListingStopCount;
     private final ZoneId zone;
     private final String geocodingUrl;
+    private final String embeddingModel;
     private final RestTemplate geocoder;
     private final int providerLimit;
     private final int shortlistLimit;
@@ -53,9 +55,11 @@ public class DailyMatchInventory {
     DailyMatchInventory(JdbcTemplate jdbc, TransactionTemplate transactions, JobService provider, DailyCatalogScope scope,
             DailyMatchAiClient ai, JobComparisonClient compatibility, AiRequestExecution execution, Clock clock, RestTemplateBuilder builder,
             @Value("${fairpath.daily-job-match.inventory-max-age}") Duration freshness,
-            @Value("${fairpath.daily-job-match.catalog-overlap}") Duration refreshOverlap,
+            @Value("${fairpath.daily-job-match.catalog-periodic-full-refresh-enabled}") boolean periodicFullRefreshEnabled,
             @Value("${fairpath.daily-job-match.catalog-full-refresh-interval}") Duration fullRefreshInterval,
+            @Value("${fairpath.daily-job-match.catalog-older-listing-stop-count}") int olderListingStopCount,
             @Value("${fairpath.daily-job-match.zone}") String zone,
+            @Value("${fairpath.daily-job-match.embedding-model}") String embeddingModel,
             @Value("${fairpath.daily-job-match.geocoding-url}") String geocodingUrl,
             @Value("${fairpath.daily-job-match.provider-timeout}") Duration providerTimeout,
             @Value("${fairpath.daily-job-match.provider-limit}") int providerLimit,
@@ -71,10 +75,15 @@ public class DailyMatchInventory {
         this.execution = execution;
         this.clock = clock;
         this.freshness = freshness;
-        this.refreshOverlap = refreshOverlap;
+        this.periodicFullRefreshEnabled = periodicFullRefreshEnabled;
         this.fullRefreshInterval = fullRefreshInterval;
+        if (olderListingStopCount < 1) {
+            throw new IllegalArgumentException("Catalog older listing stop count must be positive");
+        }
+        this.olderListingStopCount = olderListingStopCount;
         this.zone = ZoneId.of(zone);
         this.geocodingUrl = geocodingUrl;
+        this.embeddingModel = embeddingModel;
         this.geocoder = builder.connectTimeout(providerTimeout).readTimeout(providerTimeout).build();
         this.providerLimit = providerLimit;
         this.shortlistLimit = shortlistLimit;
@@ -157,8 +166,15 @@ public class DailyMatchInventory {
                         instantOrNull(rs.getTimestamp(2)), instantOrNull(rs.getTimestamp(3))), scope.keyPrefix() + "%", key)
                 .stream().findFirst().orElse(null);
         boolean full = previous == null || previous.startedAt() == null || previous.fullStartedAt() == null
-                || !started.isBefore(previous.fullStartedAt().plus(fullRefreshInterval));
-        Instant cutoff = full ? null : previous.startedAt().minus(refreshOverlap);
+                || (periodicFullRefreshEnabled && !started.isBefore(previous.fullStartedAt().plus(fullRefreshInterval)))
+                || Boolean.TRUE.equals(jdbc.queryForObject("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM daily_job_match_search_listing sl
+                            JOIN daily_job_match_inventory i USING (job_id)
+                            WHERE sl.search_key = ? AND i.embedding_model <> ?
+                        )
+                        """, Boolean.class, previous.key(), embeddingModel));
+        Instant cutoff = full ? null : previous.startedAt();
 
         if (jdbc.update("""
                 INSERT INTO daily_job_match_search (search_key, refreshed_at) VALUES (?, 'epoch')
@@ -175,6 +191,7 @@ public class DailyMatchInventory {
                     first.listings().isEmpty() ? 0 : 1 + (first.count() - 1) / first.listings().size();
             if (last > Integer.MAX_VALUE) throw new IllegalStateException("Catalog page count is out of range");
             long pagesRead = 0;
+            int consecutiveOlder = 0;
             List<String> previousPageIds = List.of();
             for (long page = 1; page <= last; page++) {
                 var result = page == 1 ? first : providerPage((int) page);
@@ -189,9 +206,19 @@ public class DailyMatchInventory {
                     break;
                 }
                 previousPageIds = pageIds;
-                if (cutoff != null && result.listings().stream().allMatch(job ->
-                        Instant.parse(job.path("created").asText()).isBefore(cutoff))) break;
-                savePage(key, result);
+                var listings = result.listings();
+                if (cutoff != null) {
+                    for (int index = 0; index < listings.size(); index++) {
+                        var postedAt = Instant.parse(listings.get(index).path("created").asText());
+                        consecutiveOlder = postedAt.isBefore(cutoff) ? consecutiveOlder + 1 : 0;
+                        if (consecutiveOlder == olderListingStopCount) {
+                            listings = listings.subList(0, index + 1);
+                            break;
+                        }
+                    }
+                }
+                savePage(key, listings);
+                if (consecutiveOlder == olderListingStopCount) break;
                 if (pagesRead % 25 == 0) {
                     log.info("Daily Job Match catalog processed {} of {} provider pages", pagesRead, last);
                 }
@@ -205,6 +232,7 @@ public class DailyMatchInventory {
                         WHERE search_key = ?
                         """, Timestamp.from(clock.instant()), Timestamp.from(started),
                         Timestamp.from(full ? started : previous.fullStartedAt()), key);
+                pruneInventory(key);
             });
             log.info("Daily Job Match US catalog refreshed ({} refresh, {} pages)", full ? "full" : "incremental", pagesRead);
         } catch (RuntimeException failure) {
@@ -215,6 +243,20 @@ public class DailyMatchInventory {
                     DELETE FROM daily_job_match_search
                     WHERE search_key LIKE ? AND search_key < ?
                     """, scope.keyPrefix() + "%", scope.keyPrefix() + LocalDate.now(clock.withZone(zone)).minusDays(2));
+    }
+
+    private void pruneInventory(String key) {
+        int removed = jdbc.update("""
+                DELETE FROM daily_job_match_inventory i
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM daily_job_match_search_listing sl
+                    JOIN daily_job_match_search s ON s.search_key = sl.search_key
+                    WHERE sl.job_id = i.job_id
+                      AND (s.search_key >= ? OR s.search_key NOT LIKE ? OR s.refreshed_at = 'epoch')
+                )
+                """, key, scope.keyPrefix() + "%");
+        log.info("Daily Job Match pruned {} jobs outside the current catalog", removed);
     }
 
     private void carryForward(String from, String to, Instant now) {
@@ -244,17 +286,20 @@ public class DailyMatchInventory {
         return provider.catalogPage(page, providerLimit);
     }
 
-    private void savePage(String key, JobService.CatalogPage page) {
+    private void savePage(String key, List<JsonNode> page) {
         var listings = new LinkedHashMap<String, Listing>();
-        page.listings().stream().map(this::listing).flatMap(Optional::stream)
+        page.stream().map(this::listing).flatMap(Optional::stream)
                 .forEach(job -> listings.putIfAbsent(job.id(), job));
         if (listings.isEmpty()) return;
         var named = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc);
         var existing = new java.util.HashSet<>(named.queryForList("""
-                SELECT job_id FROM daily_job_match_inventory WHERE job_id IN (:ids)
-                """, java.util.Map.of("ids", listings.keySet()), String.class));
+                SELECT job_id FROM daily_job_match_inventory WHERE job_id IN (:ids) AND embedding_model = :model
+                """, java.util.Map.of("ids", listings.keySet(), "model", embeddingModel), String.class));
         var fresh = listings.values().stream().filter(job -> !existing.contains(job.id())).toList();
         var vectors = fresh.isEmpty() ? null : ai.jobs(fresh.stream().map(job -> limit(job.description())).toList());
+        if (vectors != null && !embeddingModel.equals(vectors.model())) {
+            throw new IllegalStateException("Catalog embedding model does not match configuration");
+        }
         transactions.executeWithoutResult(tx -> {
             if (!fresh.isEmpty()) {
                 List<Object[]> rows = new ArrayList<>();
@@ -269,7 +314,9 @@ public class DailyMatchInventory {
                         INSERT INTO daily_job_match_inventory (job_id, title, company, location, listing_url, description,
                             salary_min, salary_max, posted_at, expires_at, embedding_model, embedding)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS extensions.vector))
-                        ON CONFLICT (job_id) DO NOTHING
+                        ON CONFLICT (job_id) DO UPDATE SET embedding = EXCLUDED.embedding,
+                            embedding_model = EXCLUDED.embedding_model, description = EXCLUDED.description
+                        WHERE daily_job_match_inventory.embedding_model <> EXCLUDED.embedding_model
                         """, rows);
             }
             List<Object[]> membership = listings.values().stream().map(job -> new Object[]{
@@ -287,13 +334,18 @@ public class DailyMatchInventory {
         return instant == null ? null : Timestamp.from(instant);
     }
 
+    public void validateLocation(String location) {
+        if (!location.isEmpty()) geocode(location);
+    }
+
     private Coordinates geocode(String location) {
         var uri = UriComponentsBuilder.fromUriString(geocodingUrl)
                 .queryParam("name", "{location}").queryParam("countryCode", "US").queryParam("count", 1)
                 .encode().buildAndExpand(location).toUri();
         var response = geocoder.getForObject(uri, JsonNode.class);
         var coordinates = response == null ? null : coordinates(response.path("results").path(0));
-        if (coordinates == null) throw new IllegalStateException("Could not resolve the US city or ZIP code");
+        if (coordinates == null) throw new org.springframework.web.server.ResponseStatusException(
+                org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, "Enter a valid US city or ZIP code");
         return coordinates;
     }
 

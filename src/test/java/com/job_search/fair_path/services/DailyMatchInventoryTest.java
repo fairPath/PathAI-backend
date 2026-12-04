@@ -33,12 +33,13 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
 
     @DynamicPropertySource
     static void geocoder(DynamicPropertyRegistry registry) {
+        registry.add("fairpath.daily-job-match.embedding-model", () -> "test");
         registry.add("fairpath.daily-job-match.geocoding-url", () -> aiService.baseUrl() + "/geocode");
         registry.add("fairpath.daily-job-match.catalog-max-days-old", () -> "10");
     }
 
     @Test
-    void incrementalRefreshCarriesOlderJobsForwardAndFullScanReconcilesMissingListings() {
+    void incrementalRefreshCarriesEligibleJobsForwardEvenAfterTheFullRefreshInterval() {
         at("2026-12-02T12:00:00Z");
         var old = listing("older", "2026-11-27T12:00:00Z");
         var expiring = listing("expiring", "2026-11-27T12:00:00Z");
@@ -57,20 +58,44 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
 
         at("2026-12-03T12:00:00Z");
         when(provider.catalogPage(eq(1), anyInt()))
-                .thenReturn(new JobService.CatalogPage(List.of(newest), 3, 3));
+                .thenReturn(new JobService.CatalogPage(List.of(newest, old), 3, 5));
         when(provider.catalogPage(eq(2), anyInt()))
-                .thenReturn(new JobService.CatalogPage(List.of(old), 3, 3));
+                .thenReturn(new JobService.CatalogPage(List.of(listing("older-2", "2026-12-02T11:59:59Z"),
+                        listing("older-3", "2026-12-02T11:59:58Z"),
+                        listing("after-stop", "2026-12-02T11:59:57Z")), 3, 5));
         inventory.refreshCatalog();
         verify(provider, never()).catalogPage(eq(3), anyInt());
-        assertThat(catalogJobs("2026-12-03")).containsExactlyInAnyOrder("new", "older");
-        verify(ai, times(2)).jobs(anyList());
+        assertThat(catalogJobs("2026-12-03")).containsExactlyInAnyOrder("new", "older", "older-2", "older-3");
+        verify(ai, times(3)).jobs(anyList());
+        assertThat(jdbc.queryForList("SELECT job_id FROM daily_job_match_inventory", String.class))
+                .doesNotContain("expiring");
 
         at("2026-12-10T12:00:00Z");
         when(provider.catalogPage(eq(1), anyInt()))
                 .thenReturn(new JobService.CatalogPage(List.of(newest), 1, 1));
         inventory.refreshCatalog();
-        assertThat(catalogJobs("2026-12-10")).containsExactly("new");
+        assertThat(catalogJobs("2026-12-10")).containsExactlyInAnyOrder("new", "older-2", "older-3");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_inventory", Integer.class)).isEqualTo(3);
+        verify(ai, times(3)).jobs(anyList());
+    }
+
+    @Test
+    void refreshReembedsExistingJobsUnderTheConfiguredModel() {
+        at("2026-12-02T12:00:00Z");
+        var listing = listing("existing", "2026-12-02T12:00:00Z");
+        var vector = new java.util.ArrayList<>(Collections.nCopies(1536, 0.0));
+        vector.set(0, 1.0);
+        when(ai.jobs(anyList())).thenReturn(
+                new DailyMatchAiClient.JobVectors(UUID.randomUUID(), "test", List.of(vector)));
+        when(provider.catalogPage(eq(1), anyInt()))
+                .thenReturn(new JobService.CatalogPage(List.of(listing), 1, 1));
+        inventory.refreshCatalog();
+        jdbc.update("UPDATE daily_job_match_inventory SET embedding_model = 'previous'");
+
+        at("2026-12-03T12:00:00Z");
+        inventory.refreshCatalog();
+        assertThat(jdbc.queryForObject("SELECT embedding_model FROM daily_job_match_inventory", String.class))
+                .isEqualTo("test");
         verify(ai, times(2)).jobs(anyList());
     }
 

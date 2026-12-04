@@ -80,6 +80,11 @@ public class DailyJobMatchService {
     @Transactional
     public DailyMatchCriteria saveCriteria(UUID userId, DailyMatchCriteria input) {
         var criteria = input.validated();
+        try {
+            inventory.validateLocation(criteria.location());
+        } catch (org.springframework.web.client.RestClientException failure) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not validate the location");
+        }
         preference(userId, true);
         jdbc.update("""
                 INSERT INTO daily_job_match_criteria (user_id, salary, location, radius_miles)
@@ -218,7 +223,7 @@ public class DailyJobMatchService {
 
     private void prepareAndDeliver(DeliveryKey key, Attempt attempt) {
         try {
-            var message = attempt.payload() == null ? prepare(key) :
+            var message = attempt.payload() == null ? prepareWithRetry(key, attempt) :
                     Optional.of(mapper.readValue(attempt.payload(), Message.class));
             if (message.isEmpty()) return;
             var payload = message.get();
@@ -234,14 +239,42 @@ public class DailyJobMatchService {
         }
     }
 
-    private Optional<Message> prepare(DeliveryKey key) {
+    private Optional<Message> prepareWithRetry(DeliveryKey key, Attempt attempt) {
+        try {
+            return prepare(key, attempt);
+        } catch (RuntimeException failure) {
+            if (AiServiceErrors.isRetryablePreparationFailure(failure)
+                    || failure instanceof org.springframework.web.client.ResourceAccessException
+                    || failure instanceof org.springframework.web.client.RestClientResponseException http
+                        && (http.getStatusCode().is5xxServerError() || http.getStatusCode().value() == 429)) {
+                requeuePreparation(key, attempt);
+            }
+            throw failure;
+        }
+    }
+
+    private void requeuePreparation(DeliveryKey key, Attempt attempt) {
+        Instant retryAt = clock.instant().plus(retryDelay);
+        if (attempt.count() > maxRetries || !retryAt.isBefore(attempt.expiresAt())) return;
+        transactions.executeWithoutResult(tx -> {
+            var active = jdbc.query("""
+                    SELECT daily_job_match_enabled_at FROM users WHERE id = ? AND enabled AND daily_job_match_enabled
+                    FOR UPDATE
+                    """, (rs, row) -> rs.getTimestamp(1).toInstant(), key.userId());
+            if (active.contains(attempt.enabledAt())) finish(key, attempt, "PENDING", retryAt, attempt.expiresAt());
+        });
+    }
+
+    private Optional<Message> prepare(DeliveryKey key, Attempt attempt) {
         var criteria = criteria(key.userId());
         if (criteria.isEmpty()) return Optional.empty();
         var saved = criteria.get();
         if (key.kind().equals("IMMEDIATE")) return Optional.of(new Message(saved, null));
-        return activeResume(key.userId())
-                .flatMap(resume -> inventory.rank(key.userId(), resume.getS3Key(), saved))
-                .map(matches -> new Message(null, matches));
+        var resume = activeResume(key.userId());
+        if (resume.isEmpty()) return Optional.empty();
+        var matches = inventory.rank(key.userId(), resume.get().getS3Key(), saved);
+        if (matches.isEmpty()) requeuePreparation(key, attempt);
+        return matches.map(jobs -> new Message(null, jobs));
     }
 
     private void deliver(DeliveryKey key, Attempt attempt, Message message) {
@@ -283,7 +316,7 @@ public class DailyJobMatchService {
             finish(key, attempt, "SENT", now, attempt.expiresAt());
         } else if (outcome == EmailDelivery.Outcome.RETRYABLE_FAILURE && attempt.count() <= maxRetries) {
             Instant retryAt = clock.instant().plus(retryDelay);
-            Instant expires = attempt.count() == 1 ? now.plus(deliveryWindow) : attempt.expiresAt();
+            Instant expires = attempt.payload() == null ? now.plus(deliveryWindow) : attempt.expiresAt();
             if (retryAt.isBefore(expires)) finish(key, attempt, "PENDING", retryAt, expires);
         }
     }

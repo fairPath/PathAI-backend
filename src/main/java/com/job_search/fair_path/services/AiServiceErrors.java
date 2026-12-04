@@ -72,6 +72,15 @@ public final class AiServiceErrors {
         return hasCause(error, ConnectException.class);
     }
 
+    static boolean isRetryablePreparationFailure(Throwable error) {
+        var ai = aiException(error);
+        if (ai != null) {
+            return ai.hasEnvelope() ? ai.retryable() : ai.httpStatus() == 429 || ai.httpStatus() >= 500;
+        }
+        if (error instanceof ComparisonFailure comparison) return comparison.retryable();
+        return isTimeout(error) || isUnreachable(error);
+    }
+
     /** Preserve the Analysis API's established outcome codes. */
     public static String analysisErrorCode(Throwable error) {
         var ai = aiException(error);
