@@ -29,8 +29,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.mail.MailAuthenticationException;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
+@TestPropertySource(properties = "fairpath.daily-job-match.send-time=09:00")
 class DailyJobMatchTest extends IntegrationTestBase {
     @Autowired DailyJobMatchService service;
     @Autowired UserRepository users;
@@ -65,11 +67,11 @@ class DailyJobMatchTest extends IntegrationTestBase {
 
         when(inventory.rank(eq(subscriber.getId()), anyString(), any()))
                 .thenReturn(Optional.empty()).thenReturn(Optional.of(List.of()));
-        at("2026-11-28T15:35:00Z");
+        at("2026-11-28T14:05:00Z");
         service.poll();
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
 
-        at("2026-11-28T15:51:00Z");
+        at("2026-11-28T14:21:00Z");
         service.poll();
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("SENT");
     }
@@ -128,7 +130,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), true);
         service.setEnabled(user.getId(), false);
 
-        at("2026-11-28T15:45:00Z");
+        at("2026-11-28T14:15:00Z");
         service.poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("CANCELED");
@@ -144,7 +146,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(early.getId(), true);
         service.poll();
 
-        at("2026-11-28T15:45:00Z");
+        at("2026-11-28T14:15:00Z");
         service.setEnabled(late.getId(), true);
         service.poll();
 
@@ -182,7 +184,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         var user = user("expired");
         service.setEnabled(user.getId(), true);
 
-        at("2026-11-28T16:31:00Z");
+        at("2026-11-28T15:01:00Z");
         service.poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("FAILED");
@@ -210,7 +212,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
             return null;
         }).when(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
 
-        at("2026-11-28T15:45:00Z");
+        at("2026-11-28T14:15:00Z");
         service.poll();
 
         var order = inOrder(mail);
