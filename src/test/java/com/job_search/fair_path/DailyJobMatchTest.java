@@ -1,6 +1,7 @@
 package com.job_search.fair_path;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -8,24 +9,99 @@ import static org.mockito.Mockito.*;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.List;
+import java.util.Optional;
 
 import com.job_search.fair_path.entity.User;
+import com.job_search.fair_path.entity.Resume;
+import com.job_search.fair_path.repository.ResumeRepository;
+import com.job_search.fair_path.services.DailyMatchCriteria;
+import com.job_search.fair_path.services.DailyMatchInventory;
 import com.job_search.fair_path.repository.UserRepository;
 import com.job_search.fair_path.services.DailyJobMatchService;
 import com.job_search.fair_path.services.EmailService;
 import com.job_search.fair_path.support.IntegrationTestBase;
 import jakarta.mail.AuthenticationFailedException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.mail.MailAuthenticationException;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
+@TestPropertySource(properties = "fairpath.daily-job-match.send-time=09:00")
 class DailyJobMatchTest extends IntegrationTestBase {
     @Autowired DailyJobMatchService service;
     @Autowired UserRepository users;
     @Autowired JdbcTemplate jdbc;
     @MockitoBean EmailService mail;
+    @MockitoBean DailyMatchInventory inventory;
+    @Autowired ResumeRepository resumes;
+
+    @BeforeEach
+    void noMatchingListings() {
+        when(inventory.rank(any(), anyString(), any())).thenReturn(Optional.of(List.of()));
+    }
+
+    @Test
+    void unresolvedLocationDoesNotReplaceSavedCriteria() {
+        var subscriber = user("unresolved-location");
+        doThrow(new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY))
+                .when(inventory).validateLocation("No such city");
+        assertThatThrownBy(() -> service.saveCriteria(subscriber.getId(),
+                new DailyMatchCriteria("", "No such city", 25)))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        assertThat(service.criteria(subscriber.getId()).orElseThrow().salary()).isEqualTo("$60k+");
+    }
+
+    @Test
+    void retriesAnUnavailableCatalogBeforeItsDeliveryExpires() {
+        at("2026-11-28T12:00:00Z");
+        var subscriber = user("catalog-retry");
+        service.setEnabled(subscriber.getId(), true);
+        service.poll();
+
+        when(inventory.rank(eq(subscriber.getId()), anyString(), any()))
+                .thenReturn(Optional.empty()).thenReturn(Optional.of(List.of()));
+        at("2026-11-28T14:05:00Z");
+        service.poll();
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
+
+        at("2026-11-28T14:21:00Z");
+        service.poll();
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("SENT");
+    }
+
+    @Test
+    void rejectsEmptyPreferencesAndRequiresSavedCriteriaToSubscribe() {
+        var user = user("no-filters");
+        jdbc.update("DELETE FROM daily_job_match_criteria WHERE user_id = ?", user.getId());
+
+        assertThatThrownBy(() -> service.saveCriteria(user.getId(), new DailyMatchCriteria("", "", null)))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST));
+        assertThatThrownBy(() -> service.setEnabled(user.getId(), true))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST));
+        assertThat(service.isEnabled(user.getId())).isFalse();
+        assertThat(deliveries(user.getId(), "IMMEDIATE")).isZero();
+    }
+
+    @Test
+    void subscriptionRequiresAnActiveResumeEvenWithSavedCriteria() {
+        var user = user("missing-resume");
+        resumes.delete(resumes.findByUserId(user.getId()).orElseThrow());
+
+        assertThatThrownBy(() -> service.setEnabled(user.getId(), true))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        assertThat(service.isEnabled(user.getId())).isFalse();
+        assertThat(deliveries(user.getId(), "IMMEDIATE")).isZero();
+    }
 
     @Test
     void optingInAndTogglingAgainOnTheSameDayQueuesOneWelcome() throws Exception {
@@ -44,7 +120,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
 
         assertThat(service.isEnabled(user.getId())).isTrue();
         assertThat(status(user, "IMMEDIATE")).isEqualTo("SENT");
-        verify(mail, times(1)).sendDailyJobMatch(eq(user.getEmail()), anyString(), anyString());
+        verify(mail, times(1)).sendDailyJobMatchConfirmation(eq(user.getEmail()), anyString(), anyString(), any());
     }
 
     @Test
@@ -54,7 +130,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), true);
         service.setEnabled(user.getId(), false);
 
-        at("2026-11-28T14:30:00Z");
+        at("2026-11-28T14:15:00Z");
         service.poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("CANCELED");
@@ -63,14 +139,14 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
-    void scheduledCatchUpExcludesUsersWhoEnabledAfterNineEastern() {
+    void scheduledCatchUpExcludesUsersWhoEnabledAfterScheduledTime() {
         at("2026-11-28T12:00:00Z");
         var early = user("early");
         var late = user("late");
         service.setEnabled(early.getId(), true);
         service.poll();
 
-        at("2026-11-28T14:30:00Z");
+        at("2026-11-28T14:15:00Z");
         service.setEnabled(late.getId(), true);
         service.poll();
 
@@ -85,9 +161,9 @@ class DailyJobMatchTest extends IntegrationTestBase {
         var temporary = user("temporary");
         var permanent = user("permanent");
         doThrow(authFailure("454 Temporary authentication failure")).doNothing()
-                .when(mail).sendDailyJobMatch(eq(temporary.getEmail()), anyString(), anyString());
+                .when(mail).sendDailyJobMatchConfirmation(eq(temporary.getEmail()), anyString(), anyString(), any());
         doThrow(authFailure("535 Credentials rejected"))
-                .when(mail).sendDailyJobMatch(eq(permanent.getEmail()), anyString(), anyString());
+                .when(mail).sendDailyJobMatchConfirmation(eq(permanent.getEmail()), anyString(), anyString(), any());
 
         service.setEnabled(temporary.getId(), true);
         service.setEnabled(permanent.getId(), true);
@@ -98,12 +174,12 @@ class DailyJobMatchTest extends IntegrationTestBase {
         at("2026-11-28T12:16:00Z");
         service.poll();
         assertThat(status(temporary, "IMMEDIATE")).isEqualTo("SENT");
-        verify(mail, times(2)).sendDailyJobMatch(eq(temporary.getEmail()), anyString(), anyString());
-        verify(mail).sendDailyJobMatch(eq(permanent.getEmail()), anyString(), anyString());
+        verify(mail, times(2)).sendDailyJobMatchConfirmation(eq(temporary.getEmail()), anyString(), anyString(), any());
+        verify(mail).sendDailyJobMatchConfirmation(eq(permanent.getEmail()), anyString(), anyString(), any());
     }
 
     @Test
-    void expiredRowsFailAndScheduledCatchUpStopsAtTenEastern() {
+    void expiredRowsFailAndScheduledCatchUpStopsAtDeliveryCutoff() {
         at("2026-11-28T12:00:00Z");
         var user = user("expired");
         service.setEnabled(user.getId(), true);
@@ -134,15 +210,15 @@ class DailyJobMatchTest extends IntegrationTestBase {
         doAnswer(call -> {
             service.setEnabled(welcome.getId(), true);
             return null;
-        }).when(mail).sendDailyJobMatch(eq(firstScheduled), anyString(), anyString());
+        }).when(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
 
         at("2026-11-28T14:15:00Z");
         service.poll();
 
         var order = inOrder(mail);
-        order.verify(mail).sendDailyJobMatch(eq(firstScheduled), anyString(), anyString());
-        order.verify(mail).sendDailyJobMatch(eq(welcome.getEmail()), anyString(), anyString());
-        order.verify(mail).sendDailyJobMatch(eq(otherScheduled), anyString(), anyString());
+        order.verify(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
+        order.verify(mail).sendDailyJobMatchConfirmation(eq(welcome.getEmail()), anyString(), anyString(), any());
+        order.verify(mail).sendDailyJobMatchDigest(eq(otherScheduled), anyString(), anyString(), any());
         order.verifyNoMoreInteractions();
     }
 
@@ -153,7 +229,16 @@ class DailyJobMatchTest extends IntegrationTestBase {
     private User user(String name) {
         var user = new User("Test", "User", name, name + "@example.invalid", "unused");
         user.setEnabled(true);
-        return users.saveAndFlush(user);
+        var saved = users.saveAndFlush(user);
+        var resume = new Resume();
+        resume.setUserId(saved.getId());
+        resume.setS3Bucket("test");
+        resume.setS3Key("resumes/" + saved.getId() + "/active.pdf");
+        resume.setFileName("active.pdf");
+        resume.setStatus(Resume.Status.ACTIVE);
+        resumes.saveAndFlush(resume);
+        service.saveCriteria(saved.getId(), new DailyMatchCriteria("$60k+", "", null));
+        return saved;
     }
 
     private String status(User user, String kind) {

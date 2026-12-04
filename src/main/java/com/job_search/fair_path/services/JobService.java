@@ -1,6 +1,7 @@
 package com.job_search.fair_path.services;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
@@ -23,7 +24,9 @@ import com.job_search.fair_path.dataTransferObject.JobResultDTO;
 public class JobService {
 
     private final RestTemplate restTemplate;
+    private final RestTemplate dailyJobMatchRestTemplate;
     private final SavedJobService savedJobService;
+    private final DailyCatalogScope catalogScope;
 
     @Value("${APP_ID}")
     private String appId;
@@ -33,9 +36,12 @@ public class JobService {
 
     private final String adzunaApiUrl = "https://api.adzuna.com/v1/api/jobs/us/search/1";
 
-    public JobService(RestTemplateBuilder builder, SavedJobService savedJobService) {
+    public JobService(RestTemplateBuilder builder, SavedJobService savedJobService, DailyCatalogScope catalogScope,
+            @Value("${fairpath.daily-job-match.provider-timeout}") Duration providerTimeout) {
         this.restTemplate = builder.build();
+        this.dailyJobMatchRestTemplate = builder.connectTimeout(providerTimeout).readTimeout(providerTimeout).build();
         this.savedJobService = savedJobService;
+        this.catalogScope = catalogScope;
     }
 
     public List<JobResultDTO> getJobs(String where, String titleOnly, Integer salaryMin, String company,
@@ -119,4 +125,29 @@ public class JobService {
         }
         return jobs;
     }
+
+    CatalogPage catalogPage(int page, int limit) {
+        var uri = org.springframework.web.util.UriComponentsBuilder
+                .fromUriString(adzunaApiUrl.substring(0, adzunaApiUrl.lastIndexOf('/') + 1) + page)
+                .queryParam("app_id", "{id}").queryParam("app_key", "{key}")
+                .queryParam("results_per_page", limit).queryParam("sort_by", "date")
+                .queryParam("max_days_old", catalogScope.maxDaysOld)
+                .queryParam("where", "{location}")
+                .queryParam("distance", Math.round(catalogScope.radiusMiles * 1.609344));
+        var variables = Map.of("id", appId, "key", appKey, "location", catalogScope.location);
+        JsonNode response = dailyJobMatchRestTemplate.getForObject(uri.encode().buildAndExpand(variables).toUri(), JsonNode.class);
+        if (response == null || !response.path("results").isArray()) {
+            throw new IllegalStateException("Job provider returned an invalid search response");
+        }
+        List<JsonNode> results = new ArrayList<>();
+        response.path("results").forEach(results::add);
+        int pageCount = response.path("total_pages").asInt(response.path("pages").asInt(-1));
+        long count = response.path("count").asLong(-1);
+        if (pageCount < 0 && count < 0) {
+            throw new IllegalStateException("Job provider did not report pagination");
+        }
+        return new CatalogPage(results, pageCount, count);
+    }
+
+    record CatalogPage(List<JsonNode> listings, int pageCount, long count) {}
 }

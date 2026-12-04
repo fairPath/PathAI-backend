@@ -4,6 +4,7 @@ import com.job_search.fair_path.dataTransferObject.UserProfileDTO;
 import com.job_search.fair_path.entity.User;
 import com.job_search.fair_path.services.UserService;
 import com.job_search.fair_path.services.DailyJobMatchService;
+import com.job_search.fair_path.services.DailyMatchCriteria;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 
 import org.springframework.http.HttpStatus;
@@ -43,15 +44,24 @@ public class UserController {
 
     @GetMapping("/me/daily-job-match")
     public DailyJobMatchPreference dailyJobMatch(@AuthenticationPrincipal User user) {
-        return new DailyJobMatchPreference(dailyJobMatch.isEnabled(user.getId()));
+        return new DailyJobMatchPreference(dailyJobMatch.isEnabled(user.getId()),
+                dailyJobMatch.criteria(user.getId()).orElse(null));
     }
 
     @PutMapping("/me/daily-job-match")
     public DailyJobMatchPreference updateDailyJobMatch(@AuthenticationPrincipal User user,
             @RequestBody DailyJobMatchPreference preference) {
         if (preference.enabled() == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        return new DailyJobMatchPreference(dailyJobMatch.setEnabled(user.getId(), preference.enabled()));
+        return new DailyJobMatchPreference(dailyJobMatch.setEnabled(user.getId(), preference.enabled()),
+                dailyJobMatch.criteria(user.getId()).orElse(null));
     }
 
-    public record DailyJobMatchPreference(Boolean enabled) {}
+    @PutMapping("/me/daily-job-match/criteria")
+    public DailyJobMatchPreference saveDailyJobMatchCriteria(@AuthenticationPrincipal User user,
+            @RequestBody DailyMatchCriteria criteria) {
+        var saved = dailyJobMatch.saveCriteria(user.getId(), criteria);
+        return new DailyJobMatchPreference(dailyJobMatch.isEnabled(user.getId()), saved);
+    }
+
+    public record DailyJobMatchPreference(Boolean enabled, DailyMatchCriteria criteria) {}
 }
