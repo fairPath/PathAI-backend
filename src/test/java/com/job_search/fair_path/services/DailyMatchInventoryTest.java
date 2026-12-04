@@ -99,6 +99,22 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
         verify(ai, times(2)).jobs(anyList());
     }
 
+    @Test
+    void geocodingKeepsLocationInTheQueryAndDoesNotFollowRedirects() {
+        String location = "St. John's + Harbor";
+        aiService.stubFor(get(urlPathEqualTo("/geocode"))
+                .withQueryParam("name", equalTo(location)).withQueryParam("countryCode", equalTo("US"))
+                .withQueryParam("count", equalTo("1"))
+                .willReturn(okJson("{\"results\":[{\"latitude\":40.75,\"longitude\":-73.99}]}")));
+        inventory.validateLocation(location);
+
+        aiService.stubFor(get(urlPathEqualTo("/geocode")).withQueryParam("name", equalTo("Redirect City"))
+                .willReturn(aResponse().withStatus(302).withHeader("Location", aiService.baseUrl() + "/other")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> inventory.validateLocation("Redirect City"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        aiService.verify(0, getRequestedFor(urlPathEqualTo("/other")));
+    }
+
     private List<String> catalogJobs(String date) {
         return jdbc.queryForList("""
                 SELECT job_id FROM daily_job_match_search_listing WHERE search_key = ?

@@ -1,5 +1,7 @@
 package com.job_search.fair_path.services;
 
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
@@ -18,7 +20,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.DefaultUriBuilderFactory;
 import org.springframework.web.util.UriComponentsBuilder;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -44,7 +48,7 @@ public class DailyMatchInventory {
     private final Duration fullRefreshInterval;
     private final int olderListingStopCount;
     private final ZoneId zone;
-    private final String geocodingUrl;
+    private final String geocodingRequestTemplate;
     private final String embeddingModel;
     private final RestTemplate geocoder;
     private final int providerLimit;
@@ -82,9 +86,23 @@ public class DailyMatchInventory {
         }
         this.olderListingStopCount = olderListingStopCount;
         this.zone = ZoneId.of(zone);
-        this.geocodingUrl = geocodingUrl;
+        URI endpoint = URI.create(geocodingUrl);
+        if (!("https".equals(endpoint.getScheme()) || "http".equals(endpoint.getScheme()))
+                || endpoint.getHost() == null || endpoint.getUserInfo() != null
+                || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null) {
+            throw new IllegalArgumentException("Geocoding endpoint must be an HTTP(S) URL without credentials, query or fragment");
+        }
+        this.geocodingRequestTemplate = UriComponentsBuilder.fromUri(endpoint)
+                .queryParam("name", "{location}").queryParam("countryCode", "US").queryParam("count", 1)
+                .build().toUriString();
         this.embeddingModel = embeddingModel;
-        this.geocoder = builder.connectTimeout(providerTimeout).readTimeout(providerTimeout).build();
+        var httpClient = HttpClient.newBuilder().connectTimeout(providerTimeout)
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        var requestFactory = new JdkClientHttpRequestFactory(httpClient);
+        requestFactory.setReadTimeout(providerTimeout);
+        var uriFactory = new DefaultUriBuilderFactory();
+        uriFactory.setEncodingMode(DefaultUriBuilderFactory.EncodingMode.TEMPLATE_AND_VALUES);
+        this.geocoder = builder.requestFactory(() -> requestFactory).uriTemplateHandler(uriFactory).build();
         this.providerLimit = providerLimit;
         this.shortlistLimit = shortlistLimit;
         this.matchLimit = matchLimit;
@@ -339,10 +357,7 @@ public class DailyMatchInventory {
     }
 
     private Coordinates geocode(String location) {
-        var uri = UriComponentsBuilder.fromUriString(geocodingUrl)
-                .queryParam("name", "{location}").queryParam("countryCode", "US").queryParam("count", 1)
-                .encode().buildAndExpand(location).toUri();
-        var response = geocoder.getForObject(uri, JsonNode.class);
+        var response = geocoder.getForObject(geocodingRequestTemplate, JsonNode.class, location);
         var coordinates = response == null ? null : coordinates(response.path("results").path(0));
         if (coordinates == null) throw new org.springframework.web.server.ResponseStatusException(
                 org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, "Enter a valid US city or ZIP code");
