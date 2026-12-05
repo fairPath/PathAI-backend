@@ -7,7 +7,6 @@ import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.core.task.TaskRejectedException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -38,38 +37,26 @@ public class AnalysisRunner {
     private final ResumeAnalysisAiClient aiClient;
     private final ObjectMapper objectMapper;
     private final AiRequestExecution execution;
+    private final AiPools pools;
     private final AnalysisService analysisService;
 
     public AnalysisRunner(AnalysisRepository analysisRepository, ResumeAnalysisAiClient aiClient,
-            ObjectMapper objectMapper, AiRequestExecution execution, AnalysisService analysisService) {
+            ObjectMapper objectMapper, AiRequestExecution execution, AiPools pools, AnalysisService analysisService) {
         this.analysisRepository = analysisRepository;
         this.aiClient = aiClient;
         this.objectMapper = objectMapper;
         this.execution = execution;
+        this.pools = pools;
         this.analysisService = analysisService;
     }
 
-    // The shared @Async executor returns immediately, and the guarded
-    // updates below each run in their own transaction instead of joining the
-    // one that has already committed.
+    // Hands the work to the analysis pool and returns at once. The guarded updates
+    // below each run in their own transaction instead of joining the committed one.
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onAnalysisRequested(AnalysisRequestedEvent event) {
         UUID id = event.request().correlationId();
-        try {
-            execution.executeAnalysis(() -> run(event.request()));
-        } catch (TaskRejectedException busy) {
-            // The queue is full. The row is committed, so fail it for the next poll; never throw after commit.
-            log.warn("Analysis queue full, failing the row correlation_id={}", id);
-            try {
-                if (analysisRepository.failPending(id, AiErrorCodes.AI_BUSY) == 0) {
-                    log.warn("Busy failure discarded, the row is no longer PENDING correlation_id={}", id);
-                }
-            } catch (RuntimeException e) {
-                // e.g. the database is down; the sweep times the row out later.
-                log.error("Could not mark the Analysis busy correlation_id={} error={}", id,
-                        e.getClass().getSimpleName());
-            }
-        }
+        pools.submitAnalysis(id, () -> run(event.request()),
+                () -> analysisRepository.failPending(id, AiErrorCodes.AI_BUSY) > 0);
     }
 
     /**
@@ -83,12 +70,12 @@ public class AnalysisRunner {
             process(id, request);
         } catch (RuntimeException e) {
             // Class name only: exception messages can carry row data.
-            log.error("Analysis runner failed correlation_id={} error={}", id, e.getClass().getSimpleName());
+            log.error("Analysis runner failed correlation_id={} error_type={}", id, e.getClass().getSimpleName());
             try {
                 fail(id, AiErrorCodes.INTERNAL_ERROR);
             } catch (RuntimeException again) {
                 // e.g. the database is down; the sweep times the row out later.
-                log.error("Could not mark the Analysis failed correlation_id={} error={}", id,
+                log.error("Could not mark the Analysis failed correlation_id={} error_type={}", id,
                         again.getClass().getSimpleName());
             }
         }
@@ -113,7 +100,7 @@ public class AnalysisRunner {
             if (e instanceof AiServiceException ex && ex.httpStatus() == 401)
                 log.error("AI service rejected the internal token correlation_id={}", id);
             String errorCode = AiServiceErrors.analysisErrorCode(e);
-            log.warn("AI-service call failed correlation_id={} error={} error_code={}", id,
+            log.warn("AI-service call failed correlation_id={} error_type={} error_code={}", id,
                     e.getClass().getSimpleName(), errorCode);
             fail(id, errorCode);
             return;

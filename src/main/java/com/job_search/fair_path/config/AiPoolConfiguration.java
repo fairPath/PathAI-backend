@@ -6,12 +6,11 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import org.springframework.util.Assert;
 
 /**
- * Separate bounded capacity for each feature, with the same shared execution/retry implementation.
- * A full queue rejects the submission (AbortPolicy, surfaced as Spring's TaskRejectedException);
- * each feature's listener turns that into an AI_BUSY failure.
+ * One bounded pool per user-triggered AI feature. A full queue rejects the submission (AbortPolicy,
+ * surfaced as Spring's TaskRejectedException), and AiPools turns that into an AI_BUSY failure.
+ * The sizes are validated by AiPoolProperties.
  */
 @Configuration
 @EnableConfigurationProperties(AiPoolProperties.class)
@@ -27,8 +26,6 @@ public class AiPoolConfiguration {
     }
 
     private ThreadPoolTaskExecutor executor(int threads, int queueCapacity, String prefix) {
-        Assert.isTrue(threads > 0, "AI executor thread count must be positive");
-        Assert.isTrue(queueCapacity >= 0, "AI executor queue capacity must not be negative");
         var executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(threads);
         executor.setMaxPoolSize(threads);

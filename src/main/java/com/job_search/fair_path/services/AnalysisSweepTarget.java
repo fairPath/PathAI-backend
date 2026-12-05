@@ -9,29 +9,31 @@ import com.job_search.fair_path.config.AiPoolProperties;
 import com.job_search.fair_path.config.AnalysisProperties;
 import com.job_search.fair_path.repository.AnalysisRepository;
 
-/** PENDING (from created_at) and PROCESSING (from started_at) Analyses past their thresholds. */
+/**
+ * PENDING Analyses older than the pending threshold (from created_at) and PROCESSING ones older
+ * than the processing threshold (from started_at). The SQL is AnalysisRepository.timeOutStale.
+ */
 @Component
 public class AnalysisSweepTarget implements SweepTarget {
-    private final AnalysisRepository repository;
-    private final AnalysisProperties properties;
-    private final AiPoolProperties pool;
+    private final AnalysisRepository analyses;
+    private final AnalysisProperties limits;
+    private final AiPoolProperties pools;
 
-    public AnalysisSweepTarget(AnalysisRepository repository, AnalysisProperties properties,
-            AiPoolProperties pool) {
-        this.repository = repository;
-        this.properties = properties;
-        this.pool = pool;
+    public AnalysisSweepTarget(AnalysisRepository analyses, AnalysisProperties limits, AiPoolProperties pools) {
+        this.analyses = analyses;
+        this.limits = limits;
+        this.pools = pools;
     }
 
     @Override public String name() { return "analysis"; }
-    @Override public Duration pendingStaleAfter() { return properties.pendingStaleAfter(); }
-    @Override public Duration processingStaleAfter() { return properties.processingStaleAfter(); }
-    @Override public int poolThreads() { return pool.analysisThreads(); }
-    @Override public int poolQueueCapacity() { return pool.analysisQueueCapacity(); }
+    @Override public Duration pendingStaleAfter() { return limits.pendingStaleAfter(); }
+    @Override public Duration processingStaleAfter() { return limits.processingStaleAfter(); }
+    @Override public int poolThreads() { return pools.analysisThreads(); }
+    @Override public int poolQueueCapacity() { return pools.analysisQueueCapacity(); }
 
     @Override
     public int sweep(Instant now) {
-        return repository.timeOutStale(AiErrorCodes.ANALYSIS_TIMED_OUT,
+        return analyses.timeOutStale(AiErrorCodes.ANALYSIS_TIMED_OUT,
                 now.minus(pendingStaleAfter()), now.minus(processingStaleAfter())).size();
     }
 }

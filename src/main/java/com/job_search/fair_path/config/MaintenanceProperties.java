@@ -1,15 +1,14 @@
 package com.job_search.fair_path.config;
 
-import java.time.Duration;
-
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
-/** Shared maintenance scheduler and stranded-work sweep (fairpath.maintenance.*). */
+/**
+ * The shared maintenance scheduler (fairpath.maintenance.*). The sweep's interval and on/off switch
+ * are read by SweepConfiguration's @Scheduled and @ConditionalOnProperty directly.
+ */
 @ConfigurationProperties("fairpath.maintenance")
 public record MaintenanceProperties(
         /** One thread per scheduled job: the sweep, account deletion and Daily Job Match. */
-        @DefaultValue("3") int schedulerThreads,
-        /** Fixed delay between sweeps. */
-        @DefaultValue("1m") Duration sweepInterval) {
+        @DefaultValue("3") int schedulerThreads) {
 }
