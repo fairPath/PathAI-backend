@@ -104,13 +104,12 @@ Saving through `POST /saved-jobs/prepare` only persists the job. An explicit
 The JWT owner scopes every saved-job and active-resume lookup. Repeated clicks
 while PENDING reuse the existing request; a later manual check creates a new request ID.
 
-Both Analysis and comparison dispatch after commit through `AiRequestExecution`.
-It dispatches to independent fixed-size `@Async` pools: eight Analysis threads
-and eight comparison threads, never a scheduler thread. Configure their sizes with
-`fairpath.ai-pool.analysis-threads` and `comparison-threads`. Each pool retains
-the original queue behavior; requests beyond its worker capacity wait in its queue.
-Features supply a request/success operation; the shared component owns execution
-and Analysis's original one-retry policy.
+Both Analysis and comparison start their work after commit through `AiPools`, on
+two independent bounded pools (`analysisExecutor`, `comparisonExecutor`): eight
+threads and sixteen waiting slots each by default, never a scheduler thread. Configure
+them with `fairpath.ai-pool.*`. A full pool fails the request at once with `AI_BUSY`
+(retryable). `AiRequestExecution.call` holds the shared one-retry policy. See
+[Stuck work recovery](#stuck-work-recovery).
 
 Each comparison claim resolves the latest ACTIVE resume and its live S3 key.
 Request, lease and resume-version guards reject stale results. A changed resume
@@ -131,11 +130,11 @@ Analysis policy uses its original fixed delay and does not automatically retry
 typed provider rate limits. The AI gateway still sets `store=False`.
 
 The former comparison scheduler and durable three-attempt backoff are removed.
-Like Analysis on current main, events interrupted by a restart are not replayed;
-stale-work recovery remains follow-up work. Comparison lease guards default to
-300 seconds to cover two 120-second calls plus the retry wait. Expired claims are
-failed when the comparison claim path next runs; no background inference replay
-is scheduled. The DTO continues exposing status, error/retryability and version fields.
+Events interrupted by a restart are not replayed: the stale-work sweep fails them
+(see [Stuck work recovery](#stuck-work-recovery)). Comparison leases default to
+300 seconds (`fairpath.comparison.processing-stale-after`) to cover two 120-second
+calls plus the retry wait. The sweep fails an expired lease with `COMPARISON_TIMED_OUT`;
+no inference is replayed. The DTO continues exposing status, error/retryability and version fields.
 
 The UI polls pending jobs every two seconds. Permanent failures disable Check match
 for that page session, with fixed error copy; refresh permits another deliberate attempt.
@@ -166,6 +165,57 @@ API supplies a snippet of up to 500 characters, which is preserved in full.
 Development uses an empty database with Hibernate schema updates enabled. No data
 migration is required. The UI consumes one `jobDescription` string, and the AI service
 accepts the complete description without the old 756-character limit.
+
+## Stuck work recovery
+
+Background AI work that never finishes (Spring restarted, an event was lost, a call
+hung) is marked `FAILED` within minutes, so the user can retry. Ticket: fairPath-planning #59.
+
+```text
+Click (Analyze / Check match)
+  └─ save the row PENDING + publish an event ─── commit
+       └─ AFTER_COMMIT listener ─── AiPools.submitAnalysis / submitComparison
+            ├─ pool has room → pool thread: claim (PROCESSING or a lease) → AiRequestExecution.call → guarded result
+            └─ pool full     → row FAILED / AI_BUSY at once, in a new transaction
+
+maintenanceScheduler (one thread per scheduled job)
+  └─ SweepConfiguration.poll()   at startup, then every fairpath.maintenance.sweep-interval (1 min)
+       └─ StaleWorkSweeper.sweep()   each target in its own transaction
+            ├─ AnalysisSweepTarget   → AnalysisRepository.timeOutStale
+            └─ ComparisonSweepTarget → JobComparisonQueue.timeOutStale
+```
+
+| Target | Stuck when | Measured from | Setting (default) | Code |
+|---|---|---|---|---|
+| Analysis | `PENDING` too long | `created_at` | `fairpath.analysis.pending-stale-after` (10 min) | `ANALYSIS_TIMED_OUT` |
+| Analysis | `PROCESSING` too long | `started_at` | `fairpath.analysis.processing-stale-after` (5 min) | `ANALYSIS_TIMED_OUT` |
+| Comparison | `PENDING` with no lease too long | `updated_at` ¹ | `fairpath.comparison.pending-stale-after` (10 min) | `COMPARISON_TIMED_OUT` |
+| Comparison | lease expired | `comparison_lease_until` | `fairpath.comparison.processing-stale-after` (300 s, the lease length) | `COMPARISON_TIMED_OUT` |
+
+¹ Any update to the saved job restarts this clock. That can only make the sweep later, never earlier.
+
+**Boot checks.** Spring refuses to start if a `processing-stale-after` doesn't outlast the
+slowest real call (2 × `read-timeout` + `retry-delay` = 245 s), or a `pending-stale-after`
+doesn't outlast a full queue (ceil(queue ÷ threads) × 245 s = 490 s for 16 ÷ 8). The message
+shows the sum and says which setting to change.
+
+**Log lines to look for.**
+- `Sweep timed out stale work target=analysis count=2`: the sweep failed stuck rows.
+- `AI pool full, failing the row as busy feature=comparison correlation_id=…`: `AI_BUSY`.
+- `Sweep failed target=… error_type=…`: one target's sweep failed; the others still ran.
+
+**Two kinds of background work** (`fairpath-rules` rule 14):
+
+| | User-triggered | Scheduled |
+|---|---|---|
+| Starts | after commit, through `AiPools` | an `@Scheduled` method on `config/XConfiguration` naming `maintenanceScheduler` |
+| Runs on | `analysisExecutor` / `comparisonExecutor` (`AiPoolConfiguration`) | its own scheduler thread, or its own bounded pool |
+| When busy | the row fails at once with `AI_BUSY` | the work stays in the database for the next poll |
+| Examples | Analysis, job comparison | the sweep, account deletion, Daily Job Match |
+| Adding one | a pool in `AiPoolConfiguration`, a `submit…` method in `AiPools`, and an `XSweepTarget` | an `XConfiguration` method, and `fairpath.maintenance.scheduler-threads` + 1 |
+
+Scheduled jobs today: `SweepConfiguration.poll()` (1 min), `AccountDeletionConfiguration.poll()` (2 s)
+and `DailyJobMatchConfiguration.poll()` (2 s), so `scheduler-threads=3`.
 
 ## Running tests
 
