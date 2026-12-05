@@ -16,7 +16,7 @@ public class AccountDeletionConfiguration {
     }
 
     @Scheduled(fixedDelayString = "${fairpath.account-deletion.poll-interval}",
-            scheduler = MaintenanceConfig.SCHEDULER)
+            scheduler = MaintenanceConfiguration.SCHEDULER)
     public void poll() {
         worker.run();
     }

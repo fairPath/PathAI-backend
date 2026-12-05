@@ -61,7 +61,7 @@ public class AnalysisRunner {
             // The queue is full. The row is committed, so fail it for the next poll; never throw after commit.
             log.warn("Analysis queue full, failing the row correlation_id={}", id);
             try {
-                if (analysisRepository.failPending(id, AnalysisErrorCodes.AI_BUSY) == 0) {
+                if (analysisRepository.failPending(id, AiErrorCodes.AI_BUSY) == 0) {
                     log.warn("Busy failure discarded, the row is no longer PENDING correlation_id={}", id);
                 }
             } catch (RuntimeException e) {
@@ -85,7 +85,7 @@ public class AnalysisRunner {
             // Class name only: exception messages can carry row data.
             log.error("Analysis runner failed correlation_id={} error={}", id, e.getClass().getSimpleName());
             try {
-                fail(id, AnalysisErrorCodes.INTERNAL_ERROR);
+                fail(id, AiErrorCodes.INTERNAL_ERROR);
             } catch (RuntimeException again) {
                 // e.g. the database is down; the sweep times the row out later.
                 log.error("Could not mark the Analysis failed correlation_id={} error={}", id,
@@ -128,7 +128,7 @@ public class AnalysisRunner {
         String issuesJson = isWellFormed(response) ? issuesJson(response) : null;
         if (issuesJson == null) {
             log.warn("AI-service response is malformed, not stored correlation_id={}", id);
-            fail(id, AnalysisErrorCodes.INTERNAL_ERROR);
+            fail(id, AiErrorCodes.INTERNAL_ERROR);
             return;
         }
 

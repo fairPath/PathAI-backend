@@ -13,13 +13,13 @@ import org.springframework.boot.test.util.TestPropertyValues;
 import org.springframework.context.annotation.*;
 import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import com.job_search.fair_path.config.AiExecutionConfig;
+import com.job_search.fair_path.config.AiPoolConfiguration;
 import com.job_search.fair_path.config.AiServiceProperties;
 
 class ComparisonSchedulingTest {
     @Configuration
     @EnableAsync
-    @Import(AiExecutionConfig.class)
+    @Import(AiPoolConfiguration.class)
     static class Config {
         @Bean AiRequestExecution execution() {
             return new AiRequestExecution(new AiServiceProperties("http://unused", "token",
@@ -68,8 +68,8 @@ class ComparisonSchedulingTest {
     @Test
     void poolSizesAreIndependentlyConfigurable() {
         try (var context = new AnnotationConfigApplicationContext()) {
-            TestPropertyValues.of("fairpath.ai-execution.analysis-threads=2",
-                "fairpath.ai-execution.comparison-threads=3").applyTo(context);
+            TestPropertyValues.of("fairpath.ai-pool.analysis-threads=2",
+                "fairpath.ai-pool.comparison-threads=3").applyTo(context);
             context.register(Config.class);
             context.refresh();
             assertEquals(2, context.getBean("analysisExecutor", ThreadPoolTaskExecutor.class).getMaxPoolSize());
@@ -81,7 +81,7 @@ class ComparisonSchedulingTest {
     @ValueSource(strings = {"analysis", "comparison"})
     void nonpositivePoolSizeFailsStartup(String feature) {
         try (var context = new AnnotationConfigApplicationContext()) {
-            TestPropertyValues.of("fairpath.ai-execution." + feature + "-threads=0").applyTo(context);
+            TestPropertyValues.of("fairpath.ai-pool." + feature + "-threads=0").applyTo(context);
             context.register(Config.class);
             assertThrows(org.springframework.beans.factory.BeanCreationException.class, context::refresh);
         }
@@ -90,8 +90,8 @@ class ComparisonSchedulingTest {
     @Test
     void aFullQueueRejectsTheNextSubmissionAndTheQueuedWorkStillRuns() throws Exception {
         try (var context = new AnnotationConfigApplicationContext()) {
-            TestPropertyValues.of("fairpath.ai-execution.analysis-threads=1",
-                "fairpath.ai-execution.analysis-queue-capacity=2").applyTo(context);
+            TestPropertyValues.of("fairpath.ai-pool.analysis-threads=1",
+                "fairpath.ai-pool.analysis-queue-capacity=2").applyTo(context);
             context.register(Config.class);
             context.refresh();
             var execution = context.getBean(AiRequestExecution.class);
@@ -118,7 +118,7 @@ class ComparisonSchedulingTest {
     @Test
     void queueCapacityDefaultsToSixteenAndZeroMeansNoWaiting() {
         try (var context = new AnnotationConfigApplicationContext()) {
-            TestPropertyValues.of("fairpath.ai-execution.comparison-queue-capacity=0").applyTo(context);
+            TestPropertyValues.of("fairpath.ai-pool.comparison-queue-capacity=0").applyTo(context);
             context.register(Config.class);
             context.refresh();
             assertEquals(16, context.getBean("analysisExecutor", ThreadPoolTaskExecutor.class).getQueueCapacity());
@@ -130,7 +130,7 @@ class ComparisonSchedulingTest {
     @ValueSource(strings = {"analysis", "comparison"})
     void negativeQueueCapacityFailsStartup(String feature) {
         try (var context = new AnnotationConfigApplicationContext()) {
-            TestPropertyValues.of("fairpath.ai-execution." + feature + "-queue-capacity=-1").applyTo(context);
+            TestPropertyValues.of("fairpath.ai-pool." + feature + "-queue-capacity=-1").applyTo(context);
             context.register(Config.class);
             assertThrows(org.springframework.beans.factory.BeanCreationException.class, context::refresh);
         }

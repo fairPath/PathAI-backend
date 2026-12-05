@@ -5,7 +5,7 @@ import java.time.Instant;
 
 import org.springframework.stereotype.Component;
 
-import com.job_search.fair_path.config.AiExecutionProperties;
+import com.job_search.fair_path.config.AiPoolProperties;
 import com.job_search.fair_path.config.AnalysisProperties;
 import com.job_search.fair_path.repository.AnalysisRepository;
 
@@ -14,10 +14,10 @@ import com.job_search.fair_path.repository.AnalysisRepository;
 public class AnalysisSweepTarget implements SweepTarget {
     private final AnalysisRepository repository;
     private final AnalysisProperties properties;
-    private final AiExecutionProperties pool;
+    private final AiPoolProperties pool;
 
     public AnalysisSweepTarget(AnalysisRepository repository, AnalysisProperties properties,
-            AiExecutionProperties pool) {
+            AiPoolProperties pool) {
         this.repository = repository;
         this.properties = properties;
         this.pool = pool;
@@ -31,7 +31,7 @@ public class AnalysisSweepTarget implements SweepTarget {
 
     @Override
     public int sweep(Instant now) {
-        return repository.timeOutStale(AnalysisErrorCodes.ANALYSIS_TIMED_OUT,
+        return repository.timeOutStale(AiErrorCodes.ANALYSIS_TIMED_OUT,
                 now.minus(pendingStaleAfter()), now.minus(processingStaleAfter())).size();
     }
 }

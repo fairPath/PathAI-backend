@@ -23,10 +23,10 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 
 import com.job_search.fair_path.config.AccountDeletionConfiguration;
 import com.job_search.fair_path.config.DailyJobMatchConfiguration;
-import com.job_search.fair_path.config.MaintenanceConfig;
+import com.job_search.fair_path.config.MaintenanceConfiguration;
 import com.job_search.fair_path.services.AccountDeletionWorker;
 import com.job_search.fair_path.services.DailyJobMatchService;
-import com.job_search.fair_path.services.MaintenanceSweepJob;
+import com.job_search.fair_path.config.SweepConfiguration;
 import com.job_search.fair_path.services.StaleWorkSweeper;
 
 /**
@@ -38,7 +38,7 @@ class MaintenanceSchedulingTest {
 
     @Configuration
     @EnableScheduling
-    @Import({ MaintenanceConfig.class, MaintenanceSweepJob.class, AccountDeletionConfiguration.class,
+    @Import({ MaintenanceConfiguration.class, SweepConfiguration.class, AccountDeletionConfiguration.class,
             DailyJobMatchConfiguration.class })
     static class Config {
     }

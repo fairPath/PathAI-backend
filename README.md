@@ -107,7 +107,7 @@ while PENDING reuse the existing request; a later manual check creates a new req
 Both Analysis and comparison dispatch after commit through `AiRequestExecution`.
 It dispatches to independent fixed-size `@Async` pools: eight Analysis threads
 and eight comparison threads, never a scheduler thread. Configure their sizes with
-`fairpath.ai-execution.analysis-threads` and `comparison-threads`. Each pool retains
+`fairpath.ai-pool.analysis-threads` and `comparison-threads`. Each pool retains
 the original queue behavior; requests beyond its worker capacity wait in its queue.
 Features supply a request/success operation; the shared component owns execution
 and Analysis's original one-retry policy.

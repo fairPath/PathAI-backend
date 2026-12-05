@@ -22,7 +22,7 @@ import com.job_search.fair_path.services.AiServiceErrors;
  */
 @Configuration
 @EnableConfigurationProperties(AiServiceProperties.class)
-public class AiServiceClientConfig {
+public class AiServiceClientConfiguration {
 
     public static final String INTERNAL_TOKEN_HEADER = "X-Internal-Token";
 

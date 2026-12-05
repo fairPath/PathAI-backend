@@ -13,7 +13,7 @@ import org.springframework.util.Assert;
  */
 @Configuration
 @EnableConfigurationProperties({ MaintenanceProperties.class, ComparisonProperties.class })
-public class MaintenanceConfig {
+public class MaintenanceConfiguration {
 
     public static final String SCHEDULER = "maintenanceScheduler";
 

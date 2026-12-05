@@ -117,7 +117,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.error_code").value("AI_BUSY"))
                 .andExpect(jsonPath("$.retryable").value(true));
-        assertThat(AnalysisErrorCodes.isRetryable("AI_BUSY")).isTrue();
+        assertThat(AiErrorCodes.isRetryable("AI_BUSY")).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM usage_record", Integer.class)).isZero();
         aiService.verify(0, com.github.tomakehurst.wiremock.client.WireMock.anyRequestedFor(
                 com.github.tomakehurst.wiremock.client.WireMock.anyUrl()));

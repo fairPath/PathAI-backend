@@ -14,7 +14,7 @@ public class DailyJobMatchConfiguration {
         this.service = service;
     }
 
-    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfig.SCHEDULER)
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfiguration.SCHEDULER)
     public void poll() {
         service.poll();
     }

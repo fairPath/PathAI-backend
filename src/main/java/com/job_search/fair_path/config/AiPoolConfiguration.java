@@ -14,15 +14,15 @@ import org.springframework.util.Assert;
  * each feature's listener turns that into an AI_BUSY failure.
  */
 @Configuration
-@EnableConfigurationProperties(AiExecutionProperties.class)
-public class AiExecutionConfig {
+@EnableConfigurationProperties(AiPoolProperties.class)
+public class AiPoolConfiguration {
     @Bean("analysisExecutor")
-    ThreadPoolTaskExecutor analysisExecutor(AiExecutionProperties properties) {
+    ThreadPoolTaskExecutor analysisExecutor(AiPoolProperties properties) {
         return executor(properties.analysisThreads(), properties.analysisQueueCapacity(), "analysis-");
     }
 
     @Bean("comparisonExecutor")
-    ThreadPoolTaskExecutor comparisonExecutor(AiExecutionProperties properties) {
+    ThreadPoolTaskExecutor comparisonExecutor(AiPoolProperties properties) {
         return executor(properties.comparisonThreads(), properties.comparisonQueueCapacity(), "comparison-");
     }
 
