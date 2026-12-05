@@ -17,16 +17,21 @@ public class JobComparisonWorker {
     private final JobComparisonQueue queue;
     private final JobComparisonClient client;
     private final AiRequestExecution execution;
+    private final AiPools pools;
 
-    public JobComparisonWorker(JobComparisonQueue queue, JobComparisonClient client, AiRequestExecution execution) {
+    public JobComparisonWorker(JobComparisonQueue queue, JobComparisonClient client, AiRequestExecution execution,
+            AiPools pools) {
         this.queue = queue;
         this.client = client;
         this.execution = execution;
+        this.pools = pools;
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onComparisonRequested(ComparisonRequestedEvent event) {
-        execution.executeComparison(() -> processNext(event.requestId()));
+        UUID id = event.requestId();
+        var busy = new ComparisonFailure(AiErrorCodes.AI_BUSY, AiErrorCodes.isRetryable(AiErrorCodes.AI_BUSY));
+        pools.submitComparison(id, () -> processNext(id), () -> queue.failPending(id, busy));
     }
 
     public void processNext() { processNext(null); }

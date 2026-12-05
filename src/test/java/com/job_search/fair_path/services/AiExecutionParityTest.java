@@ -8,11 +8,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.job_search.fair_path.config.AiServiceProperties;
 import com.job_search.fair_path.exceptions.AiServiceException;
@@ -37,11 +40,47 @@ class AiExecutionParityTest {
         ));
     }
 
-    @org.junit.jupiter.api.Test
+    @Test
+    void callReturnsOnTheFirstSuccessAndNeverRetriesAnythingButAnUnreachableService() {
+        var execution = new AiRequestExecution(new AiServiceProperties("http://unused", "token",
+            Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ZERO, 8192));
+        var calls = new AtomicInteger();
+        assertEquals("ok", execution.call(UUID.randomUUID(), () -> { calls.incrementAndGet(); return "ok"; }));
+        assertEquals(1, calls.get());
+
+        calls.set(0);
+        var other = new IllegalArgumentException("synthetic");
+        assertSame(other, assertThrows(IllegalArgumentException.class, () -> execution.call(UUID.randomUUID(), () -> {
+            calls.incrementAndGet();
+            throw other;
+        })));
+        assertEquals(1, calls.get());
+
+        // Unreachable then success: one retry.
+        calls.set(0);
+        assertEquals("ok", execution.call(UUID.randomUUID(), () -> {
+            if (calls.incrementAndGet() == 1) throw new ResourceAccessException("synthetic", new ConnectException());
+            return "ok";
+        }));
+        assertEquals(2, calls.get());
+
+        // Unreachable twice: the SECOND failure is thrown, and there is no third call.
+        calls.set(0);
+        var second = new ResourceAccessException("second", new ConnectException());
+        var thrown = assertThrows(ResourceAccessException.class, () -> execution.call(UUID.randomUUID(), () -> {
+            if (calls.incrementAndGet() == 1) throw new ResourceAccessException("first", new ConnectException());
+            throw second;
+        }));
+        assertSame(second, thrown);
+        // Pins the constant the sweep's boot check uses: change the retry and this fails until it changes too.
+        assertEquals(AiRequestExecution.CALLS_PER_REQUEST, calls.get());
+    }
+
+    @Test
     void interruptedRetryPreservesInterruptAndDoesNotSendSecondRequest() {
         var execution = new AiRequestExecution(new AiServiceProperties("http://unused", "token",
             Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofSeconds(5), 8192));
-        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var calls = new AtomicInteger();
         var refusal = new ResourceAccessException("synthetic", new ConnectException());
         Thread.currentThread().interrupt();
         try {
@@ -63,7 +102,7 @@ class AiExecutionParityTest {
             case "refused" -> new ResourceAccessException("synthetic", new ConnectException());
             case "timeout" -> new ResourceAccessException("synthetic", new SocketTimeoutException());
             case "bare503" -> new AiServiceException(503, null, null, false);
-            case "wrapped503" -> new org.springframework.web.client.RestClientException("synthetic wrapper", new AiServiceException(503, null, null, false));
+            case "wrapped503" -> new RestClientException("synthetic wrapper", new AiServiceException(503, null, null, false));
             case "typed503" -> new AiServiceException(503, id.toString(), "AI_UNAVAILABLE", true, 60);
             case "extraction" -> new AiServiceException(422, id.toString(), "TEXT_NOT_EXTRACTABLE", false);
             case "configuration" -> new AiServiceException(502, id.toString(), "AI_CONFIGURATION_ERROR", false);
@@ -79,10 +118,10 @@ class AiExecutionParityTest {
             var request = new AnalyzeRequestDTO(id, "synthetic.pdf", new KnownPiiDTO(null, null, null));
             when(repo.claim(eq(id), any())).thenReturn(1);
             when(client.analyze(request)).thenThrow(failure);
-            new AnalysisRunner(repo, client, new ObjectMapper(), execution, mock(AnalysisService.class)).run(request);
+            new AnalysisRunner(repo, client, new ObjectMapper(), execution, mock(AiPools.class), mock(AnalysisService.class)).run(request);
             verify(client, times(calls)).analyze(request);
             verify(repo).failProcessing(id, code);
-            assertEquals(retryable, AnalysisErrorCodes.isRetryable(code));
+            assertEquals(retryable, AiErrorCodes.isRetryable(code));
         } else {
             var queue = mock(JobComparisonQueue.class);
             var client = mock(JobComparisonClient.class);
@@ -90,7 +129,7 @@ class AiExecutionParityTest {
                 "job", "synthetic.pdf", "Java", 1, UUID.randomUUID(), Instant.now());
             when(queue.claim()).thenReturn(Optional.of(task));
             when(client.compare(task)).thenThrow(failure);
-            new JobComparisonWorker(queue, client, execution).processNext();
+            new JobComparisonWorker(queue, client, execution, mock(AiPools.class)).processNext();
             verify(client, times(calls)).compare(task);
             verify(queue).fail(eq(task), argThat(error -> code.equals(error.errorCode()) && error.retryable() == retryable));
         }

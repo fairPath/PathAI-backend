@@ -37,23 +37,26 @@ public class AnalysisRunner {
     private final ResumeAnalysisAiClient aiClient;
     private final ObjectMapper objectMapper;
     private final AiRequestExecution execution;
+    private final AiPools pools;
     private final AnalysisService analysisService;
 
     public AnalysisRunner(AnalysisRepository analysisRepository, ResumeAnalysisAiClient aiClient,
-            ObjectMapper objectMapper, AiRequestExecution execution, AnalysisService analysisService) {
+            ObjectMapper objectMapper, AiRequestExecution execution, AiPools pools, AnalysisService analysisService) {
         this.analysisRepository = analysisRepository;
         this.aiClient = aiClient;
         this.objectMapper = objectMapper;
         this.execution = execution;
+        this.pools = pools;
         this.analysisService = analysisService;
     }
 
-    // The shared @Async executor returns immediately, and the guarded
-    // updates below each run in their own transaction instead of joining the
-    // one that has already committed.
+    // Hands the work to the analysis pool and returns at once. The guarded updates
+    // below each run in their own transaction instead of joining the committed one.
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onAnalysisRequested(AnalysisRequestedEvent event) {
-        execution.executeAnalysis(() -> run(event.request()));
+        UUID id = event.request().correlationId();
+        pools.submitAnalysis(id, () -> run(event.request()),
+                () -> analysisRepository.failPending(id, AiErrorCodes.AI_BUSY) > 0);
     }
 
     /**
@@ -67,12 +70,12 @@ public class AnalysisRunner {
             process(id, request);
         } catch (RuntimeException e) {
             // Class name only: exception messages can carry row data.
-            log.error("Analysis runner failed correlation_id={} error={}", id, e.getClass().getSimpleName());
+            log.error("Analysis runner failed correlation_id={} error_type={}", id, e.getClass().getSimpleName());
             try {
-                fail(id, AnalysisErrorCodes.INTERNAL_ERROR);
+                fail(id, AiErrorCodes.INTERNAL_ERROR);
             } catch (RuntimeException again) {
                 // e.g. the database is down; the sweep times the row out later.
-                log.error("Could not mark the Analysis failed correlation_id={} error={}", id,
+                log.error("Could not mark the Analysis failed correlation_id={} error_type={}", id,
                         again.getClass().getSimpleName());
             }
         }
@@ -97,7 +100,7 @@ public class AnalysisRunner {
             if (e instanceof AiServiceException ex && ex.httpStatus() == 401)
                 log.error("AI service rejected the internal token correlation_id={}", id);
             String errorCode = AiServiceErrors.analysisErrorCode(e);
-            log.warn("AI-service call failed correlation_id={} error={} error_code={}", id,
+            log.warn("AI-service call failed correlation_id={} error_type={} error_code={}", id,
                     e.getClass().getSimpleName(), errorCode);
             fail(id, errorCode);
             return;
@@ -112,7 +115,7 @@ public class AnalysisRunner {
         String issuesJson = isWellFormed(response) ? issuesJson(response) : null;
         if (issuesJson == null) {
             log.warn("AI-service response is malformed, not stored correlation_id={}", id);
-            fail(id, AnalysisErrorCodes.INTERNAL_ERROR);
+            fail(id, AiErrorCodes.INTERNAL_ERROR);
             return;
         }
 

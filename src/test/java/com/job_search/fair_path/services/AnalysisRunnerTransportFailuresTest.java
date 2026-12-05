@@ -46,7 +46,7 @@ class AnalysisRunnerTransportFailuresTest {
         AiServiceProperties properties = new AiServiceProperties("http://unused", "token",
                 Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ZERO, 8192);
         runner = new AnalysisRunner(repository, aiClient, new ObjectMapper(), new AiRequestExecution(properties),
-                mock(AnalysisService.class));
+                mock(AiPools.class), mock(AnalysisService.class));
     }
 
     @Test

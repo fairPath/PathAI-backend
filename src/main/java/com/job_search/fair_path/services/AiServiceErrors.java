@@ -76,10 +76,10 @@ public final class AiServiceErrors {
     public static String analysisErrorCode(Throwable error) {
         var ai = aiException(error);
         if (ai != null) {
-            if (ai.httpStatus() == 401) return AnalysisErrorCodes.INTERNAL_ERROR;
-            return ai.hasEnvelope() ? ai.errorCode() : AnalysisErrorCodes.INTERNAL_ERROR;
+            if (ai.httpStatus() == 401) return AiErrorCodes.INTERNAL_ERROR;
+            return ai.hasEnvelope() ? ai.errorCode() : AiErrorCodes.INTERNAL_ERROR;
         }
-        return isTimeout(error) ? AnalysisErrorCodes.ANALYSIS_TIMED_OUT : AnalysisErrorCodes.INTERNAL_ERROR;
+        return isTimeout(error) ? AiErrorCodes.ANALYSIS_TIMED_OUT : AiErrorCodes.INTERNAL_ERROR;
     }
 
     public static boolean hasMismatchedCorrelation(Throwable error, UUID id) {

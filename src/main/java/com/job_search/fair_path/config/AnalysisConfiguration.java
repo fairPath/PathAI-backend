@@ -9,7 +9,7 @@ import org.springframework.context.annotation.Configuration;
 /** Analysis limits: their config, and the app clock they compare against (so tests can move it). */
 @Configuration
 @EnableConfigurationProperties(AnalysisProperties.class)
-public class AnalysisConfig {
+public class AnalysisConfiguration {
 
     @Bean
     Clock clock() {
