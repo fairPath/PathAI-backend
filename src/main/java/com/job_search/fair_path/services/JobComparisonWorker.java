@@ -33,7 +33,7 @@ public class JobComparisonWorker {
             // The queue is full. The row is committed, so fail it for the next poll; never throw after commit.
             logger.warn("Comparison queue full, failing the row correlation_id={}", event.requestId());
             try {
-                queue.failPending(event.requestId(), new ComparisonFailure(AnalysisErrorCodes.AI_BUSY, true));
+                queue.failPending(event.requestId(), new ComparisonFailure(AiErrorCodes.AI_BUSY, true));
             } catch (RuntimeException error) {
                 // e.g. the database is down; the sweep times the row out later.
                 logger.error("Could not mark the comparison busy error_type={}", error.getClass().getSimpleName());

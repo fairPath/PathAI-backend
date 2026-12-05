@@ -7,7 +7,7 @@ import java.time.Instant;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
-import com.job_search.fair_path.config.AiExecutionProperties;
+import com.job_search.fair_path.config.AiPoolProperties;
 import com.job_search.fair_path.config.ComparisonProperties;
 
 /**
@@ -23,13 +23,11 @@ import com.job_search.fair_path.config.ComparisonProperties;
  */
 @Component
 public class ComparisonSweepTarget implements SweepTarget {
-    static final String COMPARISON_TIMED_OUT = "COMPARISON_TIMED_OUT";
-
     private final JdbcTemplate jdbc;
     private final ComparisonProperties properties;
-    private final AiExecutionProperties pool;
+    private final AiPoolProperties pool;
 
-    public ComparisonSweepTarget(JdbcTemplate jdbc, ComparisonProperties properties, AiExecutionProperties pool) {
+    public ComparisonSweepTarget(JdbcTemplate jdbc, ComparisonProperties properties, AiPoolProperties pool) {
         this.jdbc = jdbc;
         this.properties = properties;
         this.pool = pool;
@@ -51,7 +49,7 @@ public class ComparisonSweepTarget implements SweepTarget {
                     AND ((comparison_lease_until IS NOT NULL AND comparison_lease_until <= ?)
                         OR (comparison_lease_until IS NULL AND updated_at <= ?))
                 RETURNING id
-                """, COMPARISON_TIMED_OUT, Timestamp.from(now), Timestamp.from(now),
+                """, AiErrorCodes.COMPARISON_TIMED_OUT, Timestamp.from(now), Timestamp.from(now),
                 Timestamp.from(now.minus(pendingStaleAfter()))).size();
     }
 }

@@ -26,7 +26,7 @@ public class DailyJobMatchConfiguration {
         this.workers = workers;
     }
 
-    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfig.SCHEDULER)
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfiguration.SCHEDULER)
     public void poll() {
         service.expirePendingDeliveries();
         try {

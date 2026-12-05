@@ -43,7 +43,7 @@ public class AiServiceException extends RuntimeException {
         return errorCode;
     }
 
-    /** What the AI service said. The stored retryability comes from the code, see AnalysisErrorCodes. */
+    /** What the AI service said. The stored retryability comes from the code, see AiErrorCodes. */
     public boolean retryable() {
         return retryable;
     }

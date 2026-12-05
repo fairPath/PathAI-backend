@@ -117,7 +117,7 @@ class AiExecutionParityTest {
             new AnalysisRunner(repo, client, new ObjectMapper(), execution, mock(AnalysisService.class)).run(request);
             verify(client, times(calls)).analyze(request);
             verify(repo).failProcessing(id, code);
-            assertEquals(retryable, AnalysisErrorCodes.isRetryable(code));
+            assertEquals(retryable, AiErrorCodes.isRetryable(code));
         } else {
             var queue = mock(JobComparisonQueue.class);
             var client = mock(JobComparisonClient.class);
