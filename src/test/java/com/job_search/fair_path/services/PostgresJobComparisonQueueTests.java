@@ -4,6 +4,8 @@ import com.job_search.fair_path.exceptions.ComparisonFailure;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -17,6 +19,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.job_search.fair_path.config.ComparisonProperties;
 import com.job_search.fair_path.support.IntegrationTestBase;
 
 /** Runs on the shared Testcontainers Postgres, in a separate random schema, never application rows. */
@@ -26,7 +29,6 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
     private JdbcTemplate admin;
     private JdbcTemplate jdbc;
     private JobComparisonQueue queue;
-    private ComparisonSweepTarget sweep;
     private String schema;
     private UUID id;
     private UUID requestId;
@@ -66,10 +68,8 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
                     updated_at timestamptz DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
-        queue = new JobComparisonQueue(jdbc, new ObjectMapper());
-        sweep = new ComparisonSweepTarget(jdbc, new com.job_search.fair_path.config.ComparisonProperties(
-                java.time.Duration.ofMinutes(10), java.time.Duration.ofSeconds(300)),
-                new com.job_search.fair_path.config.AiPoolProperties(8, 8, 16, 16));
+        queue = new JobComparisonQueue(jdbc, new ObjectMapper(),
+                new ComparisonProperties(Duration.ofMinutes(10), Duration.ofSeconds(300)));
         id = UUID.randomUUID();
         requestId = UUID.randomUUID();
         insert(id, requestId);
@@ -93,7 +93,7 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
         var first = queue.claim().orElseThrow();
         assertTrue(queue.claim().isEmpty());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
-        assertEquals(1, sweep.sweep(java.time.Instant.now()));
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Instant.now(), Instant.now().minus(Duration.ofMinutes(10))).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
         assertFalse(queue.complete(first, result));
@@ -169,7 +169,7 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
     void processDeathOnLastAttemptEventuallyBecomesFailed() {
         assertEquals(1, queue.claim().orElseThrow().attempt());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
-        assertEquals(1, sweep.sweep(java.time.Instant.now()));
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Instant.now(), Instant.now().minus(Duration.ofMinutes(10))).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
     }

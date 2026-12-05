@@ -1,6 +1,9 @@
 package com.job_search.fair_path.services;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.anyRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -10,6 +13,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -34,7 +38,6 @@ import com.job_search.fair_path.support.AnalysisTestSupport;
  */
 class BoundedQueuesTest extends AnalysisTestSupport {
 
-    @Autowired AiRequestExecution execution;
     @Autowired @Qualifier("analysisExecutor") ThreadPoolTaskExecutor analysisExecutor;
     @Autowired @Qualifier("comparisonExecutor") ThreadPoolTaskExecutor comparisonExecutor;
     @Autowired @Qualifier("maintenanceScheduler") ThreadPoolTaskScheduler maintenanceScheduler;
@@ -45,17 +48,13 @@ class BoundedQueuesTest extends AnalysisTestSupport {
     private final AtomicInteger queuedRan = new AtomicInteger();
 
     @AfterEach
-    void releasePools() throws Exception {
+    void releasePools() {
         // Runs even when an assertion failed: free the threads, then wait until both pools are idle so the
         // next test class sharing this context never starts behind this one's blocked or queued work.
         release.countDown();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        for (var pool : java.util.List.of(analysisExecutor, comparisonExecutor)) {
-            while ((pool.getActiveCount() > 0 || pool.getQueueSize() > 0) && System.nanoTime() < deadline) {
-                Thread.sleep(10);
-            }
-            assertThat(pool.getActiveCount()).isZero();
-            assertThat(pool.getQueueSize()).isZero();
+        for (var pool : List.of(analysisExecutor, comparisonExecutor)) {
+            await().atMost(Duration.ofSeconds(10))
+                    .until(() -> pool.getActiveCount() == 0 && pool.getQueueSize() == 0);
         }
     }
 
@@ -67,7 +66,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         for (int i = 0; i < threads; i++) {
             submit.accept(() -> {
                 started.countDown();
-                await();
+                waitForRelease();
             });
         }
         assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
@@ -78,7 +77,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         return capacity;
     }
 
-    private void await() {
+    private void waitForRelease() {
         try {
             release.await(30, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
@@ -86,11 +85,9 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         }
     }
 
-    private void awaitQueuedWorkRan(int expected) throws Exception {
+    private void awaitQueuedWorkRan(int expected) {
         release.countDown();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (queuedRan.get() < expected && System.nanoTime() < deadline) Thread.sleep(10);
-        assertThat(queuedRan.get()).isEqualTo(expected);
+        await().atMost(Duration.ofSeconds(5)).until(() -> queuedRan.get() == expected);
     }
 
     private void saveJob() throws Exception {
@@ -107,7 +104,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
 
     @Test
     void aFullAnalysisQueueFailsTheRowWithAiBusyAndTheQueuedWorkStillRuns() throws Exception {
-        int queued = saturate(analysisExecutor, execution::executeAnalysis);
+        int queued = saturate(analysisExecutor, analysisExecutor::execute);
 
         // The request itself still returns normally: the listener must not throw after commit.
         mockMvc.perform(post("/resumes/analyze").header("Authorization", bearerToken))
@@ -119,15 +116,14 @@ class BoundedQueuesTest extends AnalysisTestSupport {
                 .andExpect(jsonPath("$.retryable").value(true));
         assertThat(AiErrorCodes.isRetryable("AI_BUSY")).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM usage_record", Integer.class)).isZero();
-        aiService.verify(0, com.github.tomakehurst.wiremock.client.WireMock.anyRequestedFor(
-                com.github.tomakehurst.wiremock.client.WireMock.anyUrl()));
+        aiService.verify(0, anyRequestedFor(anyUrl()));
 
         awaitQueuedWorkRan(queued);
     }
 
     @Test
     void aFullComparisonQueueFailsTheRowWithAiBusyAndTheQueuedWorkStillRuns() throws Exception {
-        int queued = saturate(comparisonExecutor, execution::executeComparison);
+        int queued = saturate(comparisonExecutor, comparisonExecutor::execute);
         doCallRealMethod().when(comparisonWorker).onComparisonRequested(any());
         saveJob();
 
@@ -139,16 +135,15 @@ class BoundedQueuesTest extends AnalysisTestSupport {
                 .containsEntry("comparison_error_code", "AI_BUSY").containsEntry("comparison_retryable", true)
                 .containsEntry("comparison_lease_token", null);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM usage_record", Integer.class)).isZero();
-        aiService.verify(0, com.github.tomakehurst.wiremock.client.WireMock.anyRequestedFor(
-                com.github.tomakehurst.wiremock.client.WireMock.anyUrl()));
+        aiService.verify(0, anyRequestedFor(anyUrl()));
 
         awaitQueuedWorkRan(queued);
     }
 
     @Test
     void theSweepStillRunsOnItsOwnSchedulerWhileBothPoolsAreSaturated() throws Exception {
-        saturate(analysisExecutor, execution::executeAnalysis);
-        saturate(comparisonExecutor, execution::executeComparison);
+        saturate(analysisExecutor, analysisExecutor::execute);
+        saturate(comparisonExecutor, comparisonExecutor::execute);
         UUID analysis = UUID.randomUUID();
         jdbc.update("INSERT INTO analysis (id, user_id, resume_id, status, created_at) VALUES (?, ?, ?, 'PENDING', ?)",
                 analysis, user.getId(), resume.getId(), Timestamp.from(clock.instant()));

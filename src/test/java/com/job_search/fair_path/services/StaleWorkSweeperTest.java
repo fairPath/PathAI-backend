@@ -7,7 +7,6 @@ import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
-import static org.mockito.Mockito.mock;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
@@ -17,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.ToIntFunction;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,6 +42,22 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
     @Autowired AiServiceProperties aiProperties;
     @Autowired AnalysisSweepTarget analysisTarget;
     @Autowired ComparisonSweepTarget comparisonTarget;
+
+    /** A synthetic target: thresholds and pool size, and a sweep that does nothing unless a test gives one. */
+    record FakeTarget(String name, Duration pendingStaleAfter, Duration processingStaleAfter,
+            int poolThreads, int poolQueueCapacity, ToIntFunction<Instant> onSweep) implements SweepTarget {
+        FakeTarget(Duration pending, Duration processing, int threads, int capacity) {
+            this("synthetic", pending, processing, threads, capacity, now -> 0);
+        }
+
+        @Override
+        public int sweep(Instant now) {
+            return onSweep.applyAsInt(now);
+        }
+    }
+
+    private static final AiServiceProperties AI = new AiServiceProperties("http://unused", "token",
+            Duration.ofSeconds(5), Duration.ofSeconds(120), Duration.ofSeconds(5), 8192);
 
     private User otherUser() {
         String unique = UUID.randomUUID().toString();
@@ -158,17 +174,10 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
     void aTargetFailingAfterItsUpdateIsRolledBackWhileOtherTargetsStillCommit() {
         UUID id = analysis(user, "PENDING", clock.instant(), null);
         UUID lost = savedJob("PENDING", clock.instant(), null);
-        SweepTarget failing = new SweepTarget() {
-            public String name() { return "failing"; }
-            public Duration pendingStaleAfter() { return Duration.ofMinutes(10); }
-            public Duration processingStaleAfter() { return Duration.ofMinutes(5); }
-            public int poolThreads() { return 8; }
-            public int poolQueueCapacity() { return 16; }
-            public int sweep(Instant now) {
-                jdbc.update("UPDATE analysis SET status = 'FAILED', error_code = 'PARTIAL' WHERE id = ?", id);
-                throw new IllegalStateException("synthetic failure after the update");
-            }
-        };
+        var failing = new FakeTarget("failing", Duration.ofMinutes(10), Duration.ofMinutes(5), 8, 16, now -> {
+            jdbc.update("UPDATE analysis SET status = 'FAILED', error_code = 'PARTIAL' WHERE id = ?", id);
+            throw new IllegalStateException("synthetic failure after the update");
+        });
         var runner = new StaleWorkSweeper(List.of(failing, comparisonTarget), transactions, clock, aiProperties);
 
         clock.advance(Duration.ofMinutes(11));
@@ -179,44 +188,54 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
     }
 
     @Test
-    void theRunningBootCheckRefusesAProcessingThresholdThatDoesNotOutlastTheCalls() {
-        var ai = new AiServiceProperties("http://unused", "token", Duration.ofSeconds(5),
-                Duration.ofSeconds(120), Duration.ofSeconds(5), 8192);
-        // 2 x 120 s + 5 s = 245 s
+    void theBootChecksMeasureTheSlowestRequestAndAFullQueue() {
+        // 2 × 120 s + 5 s = 245 s
         assertThat(AiRequestExecution.CALLS_PER_REQUEST).isEqualTo(2);
+        assertThat(StaleWorkSweeper.slowestRequest(AI)).isEqualTo(Duration.ofSeconds(245));
+        // ceil(16 / 8) = 2 rounds, and a queue that is not a whole number of rounds rounds up: ceil(17 / 8) = 3.
+        Duration slowest = Duration.ofSeconds(245);
+        assertThat(StaleWorkSweeper.fullQueueWait(processing(Duration.ofSeconds(300), 8, 16), slowest))
+                .isEqualTo(Duration.ofSeconds(490));
+        assertThat(StaleWorkSweeper.fullQueueWait(processing(Duration.ofSeconds(300), 8, 17), slowest))
+                .isEqualTo(Duration.ofSeconds(735));
+        assertThat(StaleWorkSweeper.fullQueueWait(processing(Duration.ofSeconds(300), 8, 0), slowest)).isZero();
+    }
+
+    @Test
+    void theRunningBootCheckRefusesAProcessingThresholdThatDoesNotOutlastTheCalls() {
+        var ai = AI;
         assertThatThrownBy(() -> new StaleWorkSweeper(List.of(target(Duration.ofSeconds(245))), transactions, clock, ai))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("processing-stale-after");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("synthetic processing-stale-after is 245 s; it must exceed 2 × read-timeout + retry-delay"
+                        + " = 2 × 120 s + 5 s = 245 s. Raise processing-stale-after or lower read-timeout.");
         new StaleWorkSweeper(List.of(target(Duration.ofSeconds(246))), transactions, clock, ai);
         // The shipped defaults pass: analysis 5 min, comparison 300 s.
         assertThat(analysisTarget.processingStaleAfter()).isGreaterThan(Duration.ofSeconds(245));
         assertThat(comparisonTarget.processingStaleAfter()).isGreaterThan(Duration.ofSeconds(245));
     }
 
-    private SweepTarget target(Duration processing) {
-        var target = mock(SweepTarget.class);
-        org.mockito.Mockito.when(target.name()).thenReturn("synthetic");
-        org.mockito.Mockito.when(target.pendingStaleAfter()).thenReturn(Duration.ofMinutes(10));
-        org.mockito.Mockito.when(target.processingStaleAfter()).thenReturn(processing);
-        org.mockito.Mockito.when(target.poolThreads()).thenReturn(8);
-        org.mockito.Mockito.when(target.poolQueueCapacity()).thenReturn(16);
-        return target;
+    /** A target whose processing threshold is under test (pending 10 min, 8 threads, queue 16). */
+    private static SweepTarget target(Duration processing) {
+        return new FakeTarget(Duration.ofMinutes(10), processing, 8, 16);
     }
 
-    private SweepTarget target(Duration pending, int threads, int capacity) {
-        var target = target(Duration.ofSeconds(300));
-        org.mockito.Mockito.when(target.pendingStaleAfter()).thenReturn(pending);
-        org.mockito.Mockito.when(target.poolThreads()).thenReturn(threads);
-        org.mockito.Mockito.when(target.poolQueueCapacity()).thenReturn(capacity);
-        return target;
+    /** A target whose pending threshold and pool are under test (processing 300 s). */
+    private static SweepTarget target(Duration pending, int threads, int capacity) {
+        return new FakeTarget(pending, Duration.ofSeconds(300), threads, capacity);
+    }
+
+    private static SweepTarget processing(Duration processing, int threads, int capacity) {
+        return new FakeTarget(Duration.ofMinutes(10), processing, threads, capacity);
     }
 
     @Test
     void theDrainBootCheckRefusesAPendingThresholdThatDoesNotOutlastAFullQueue() {
-        var ai = new AiServiceProperties("http://unused", "token", Duration.ofSeconds(5),
-                Duration.ofSeconds(120), Duration.ofSeconds(5), 8192);
-        // ceil(16 / 8) = 2 rounds x (2 x 120 s + 5 s) = 490 s
+        var ai = AI;
+        // ceil(16 / 8) = 2 rounds × (2 × 120 s + 5 s) = 490 s
         assertThatThrownBy(() -> new StaleWorkSweeper(List.of(target(Duration.ofSeconds(490), 8, 16)), transactions, clock, ai))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("pending-stale-after");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("synthetic pending-stale-after is 490 s; a full queue can wait ceil(16 / 8) = 2 rounds"
+                        + " × 245 s = 490 s. Raise pending-stale-after, or add threads, or shrink the queue.");
         new StaleWorkSweeper(List.of(target(Duration.ofSeconds(491), 8, 16)), transactions, clock, ai);
         // A queue that is not a whole number of rounds rounds up: ceil(17 / 8) = 3 rounds = 735 s.
         assertThatThrownBy(() -> new StaleWorkSweeper(List.of(target(Duration.ofSeconds(735), 8, 17)), transactions, clock, ai))

@@ -12,6 +12,7 @@ import org.springframework.util.Assert;
  * (a deletion blocked on S3, an email blocked on SMTP) never delays another (the sweep).
  */
 @Configuration
+// Comparison has no configuration class of its own, so its settings are registered here, with the sweep.
 @EnableConfigurationProperties({ MaintenanceProperties.class, ComparisonProperties.class })
 public class MaintenanceConfiguration {
 
