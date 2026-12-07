@@ -1,6 +1,8 @@
 package com.job_search.fair_path.services;
 
 import java.text.NumberFormat;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 
@@ -22,11 +24,17 @@ public class EmailService {
     @org.springframework.beans.factory.annotation.Value("${spring.mail.username}")
     private String sender;
 
+    @Autowired
+    private Clock clock;
+
+    @org.springframework.beans.factory.annotation.Value("${fairpath.daily-job-match.stale-posting-age}")
+    private Duration stalePostingAge;
+
     public void sendDailyJobMatchConfirmation(String to, String name, String settingsUrl,
             DailyMatchCriteria criteria) throws MessagingException {
         sendDailyJobMatch(to, "Daily Job Match is on", """
                 <p>Hi %s,</p>
-                <p>Your first digest runs at the next 9:00 a.m. Eastern send.</p>
+                <p>Your digest starts with the next daily catalog cycle.</p>
                 <p>Minimum salary: %s</p>
                 <p>Location: %s</p>
                 %s
@@ -45,6 +53,7 @@ public class EmailService {
             body.append("<p>Here are today's job matches.</p><ul>");
             var currency = NumberFormat.getCurrencyInstance(Locale.US);
             currency.setMaximumFractionDigits(0);
+            var staleBefore = clock.instant().minus(stalePostingAge);
             for (var job : matches) {
                 body.append("<li><strong>").append(escape(job.title())).append("</strong> · ")
                         .append(escape(job.company())).append(" · ").append(escape(job.location()));
@@ -55,8 +64,12 @@ public class EmailService {
                     if (job.salaryMax() != null) body.append(currency.format(job.salaryMax()));
                 }
                 body.append(" · Fit: ").append(job.score()).append("/100 · <a href='")
-                        .append(escape(job.url())).append("'>View job</a><br>")
-                        .append("<a href='https://www.adzuna.com/' style='display:inline-block;width:116px;height:23px'>Adzuna</a></li>");
+                        .append(escape(job.url())).append("'>View job</a><br>");
+                if (job.postedAt().isBefore(staleBefore)) {
+                    body.append("<strong>Posted more than ").append(stalePostingAge.toDays())
+                            .append(" days ago.</strong> Check the original listing to confirm it is still open.<br>");
+                }
+                body.append("<a href='https://www.adzuna.com/' style='display:inline-block;width:116px;height:23px'>Adzuna</a></li>");
             }
             body.append("</ul>");
         }

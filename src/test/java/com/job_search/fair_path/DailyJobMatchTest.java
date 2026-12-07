@@ -8,6 +8,7 @@ import static org.mockito.Mockito.*;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.UUID;
 import java.util.List;
 import java.util.Optional;
@@ -17,6 +18,7 @@ import com.job_search.fair_path.entity.Resume;
 import com.job_search.fair_path.repository.ResumeRepository;
 import com.job_search.fair_path.services.DailyMatchCriteria;
 import com.job_search.fair_path.services.DailyMatchInventory;
+import com.job_search.fair_path.services.DailyMatchDeliveryQueue;
 import com.job_search.fair_path.repository.UserRepository;
 import com.job_search.fair_path.services.DailyJobMatchService;
 import com.job_search.fair_path.services.EmailService;
@@ -29,12 +31,14 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.mail.MailAuthenticationException;
-import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
-@TestPropertySource(properties = "fairpath.daily-job-match.send-time=09:00")
 class DailyJobMatchTest extends IntegrationTestBase {
+    private static final LocalDate CATALOG_DATE = LocalDate.parse("2026-11-28");
+    private static final String CATALOG_KEY = "test-catalog:" + CATALOG_DATE;
+
     @Autowired DailyJobMatchService service;
+    @Autowired DailyMatchDeliveryQueue queue;
     @Autowired UserRepository users;
     @Autowired JdbcTemplate jdbc;
     @MockitoBean EmailService mail;
@@ -43,7 +47,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
 
     @BeforeEach
     void noMatchingListings() {
-        when(inventory.rank(any(), anyString(), any())).thenReturn(Optional.of(List.of()));
+        when(inventory.rank(any(), anyString(), any(), eq(CATALOG_KEY))).thenReturn(Optional.of(List.of()));
     }
 
     @Test
@@ -65,9 +69,10 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(subscriber.getId(), true);
         service.poll();
 
-        when(inventory.rank(eq(subscriber.getId()), anyString(), any()))
+        when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(CATALOG_KEY)))
                 .thenReturn(Optional.empty()).thenReturn(Optional.of(List.of()));
         at("2026-11-28T14:05:00Z");
+        queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
         service.poll();
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
 
@@ -139,7 +144,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
-    void scheduledCatchUpExcludesUsersWhoEnabledAfterScheduledTime() {
+    void publicationQueuesOnlyUsersSubscribedAtPublication() {
         at("2026-11-28T12:00:00Z");
         var early = user("early");
         var late = user("late");
@@ -147,6 +152,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.poll();
 
         at("2026-11-28T14:15:00Z");
+        queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
         service.setEnabled(late.getId(), true);
         service.poll();
 
@@ -213,6 +219,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         }).when(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
 
         at("2026-11-28T14:15:00Z");
+        queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
         service.poll();
 
         var order = inOrder(mail);
@@ -220,6 +227,39 @@ class DailyJobMatchTest extends IntegrationTestBase {
         order.verify(mail).sendDailyJobMatchConfirmation(eq(welcome.getEmail()), anyString(), anyString(), any());
         order.verify(mail).sendDailyJobMatchDigest(eq(otherScheduled), anyString(), anyString(), any());
         order.verifyNoMoreInteractions();
+    }
+
+    @Test
+    void midnightExpiresQueuedDigestEvenWhenItsRetryWindowIsStillOpen() throws Exception {
+        at("2026-11-29T04:45:00Z");
+        var subscriber = user("midnight");
+        service.setEnabled(subscriber.getId(), true);
+        service.poll();
+        queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
+
+        at("2026-11-29T05:00:00Z");
+        service.poll();
+
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("FAILED");
+        verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void fallbackWithNoMatchesSendsNoDigest() throws Exception {
+        at("2026-11-28T14:00:00Z");
+        var subscriber = user("empty-fallback");
+        service.setEnabled(subscriber.getId(), true);
+        service.poll();
+        String fallback = "test-catalog:2026-11-27";
+        when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(fallback)))
+                .thenReturn(Optional.of(List.of()));
+
+        queue.enqueue(CATALOG_DATE, fallback, clock.instant());
+        service.poll();
+
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("CANCELED");
+        verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
     }
 
     private void at(String instant) {

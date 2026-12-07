@@ -18,7 +18,11 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
     PRIMARY KEY (user_id, delivery_date, kind)
 );
 
-ALTER TABLE public.daily_job_match_delivery ADD COLUMN IF NOT EXISTS message_payload jsonb;
+ALTER TABLE public.daily_job_match_delivery
+    ADD COLUMN IF NOT EXISTS message_payload jsonb,
+    ADD COLUMN IF NOT EXISTS catalog_key text,
+    ADD COLUMN IF NOT EXISTS handoff_started boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS retry_blocked boolean NOT NULL DEFAULT false;
 
 CREATE INDEX IF NOT EXISTS daily_job_match_delivery_pending_idx
     ON public.daily_job_match_delivery (available_at)
@@ -63,7 +67,9 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_inventory (
     salary_min double precision,
     salary_max double precision,
     posted_at timestamptz NOT NULL,
-    expires_at timestamptz,
+    latitude double precision,
+    longitude double precision,
+    fully_remote boolean NOT NULL DEFAULT false,
     embedding_model text NOT NULL,
     embedding extensions.vector(1536) NOT NULL
 );
@@ -75,22 +81,20 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_search (
 
 ALTER TABLE public.daily_job_match_search
     ADD COLUMN IF NOT EXISTS refresh_started_at timestamptz,
-    ADD COLUMN IF NOT EXISTS full_refresh_started_at timestamptz;
+    ADD COLUMN IF NOT EXISTS full_refresh_started_at timestamptz,
+    ADD COLUMN IF NOT EXISTS refresh_attempts integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS refresh_done boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS retry_at timestamptz,
+    ADD COLUMN IF NOT EXISTS claim_token uuid,
+    ADD COLUMN IF NOT EXISTS claim_until timestamptz;
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_search_listing (
+CREATE TABLE IF NOT EXISTS public.daily_job_match_catalog_stage (
+    LIKE public.daily_job_match_inventory INCLUDING DEFAULTS,
     search_key text NOT NULL REFERENCES public.daily_job_match_search(search_key) ON DELETE CASCADE,
-    job_id text NOT NULL REFERENCES public.daily_job_match_inventory(job_id) ON DELETE CASCADE,
     PRIMARY KEY (search_key, job_id)
 );
 
-ALTER TABLE public.daily_job_match_search_listing
-    ADD COLUMN IF NOT EXISTS latitude double precision,
-    ADD COLUMN IF NOT EXISTS longitude double precision,
-    ADD COLUMN IF NOT EXISTS fully_remote boolean NOT NULL DEFAULT false,
-    ADD COLUMN IF NOT EXISTS expires_at timestamptz;
-
-CREATE INDEX IF NOT EXISTS daily_job_match_search_listing_job_idx
-    ON public.daily_job_match_search_listing (job_id);
+ALTER TABLE public.daily_job_match_catalog_stage ALTER COLUMN embedding DROP NOT NULL;
 
 CREATE TABLE IF NOT EXISTS public.daily_job_match_emailed_job (
     user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
@@ -102,5 +106,5 @@ ALTER TABLE public.daily_job_match_delivery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_job_match_criteria ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_job_match_inventory ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_job_match_search ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.daily_job_match_search_listing ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_catalog_stage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_job_match_emailed_job ENABLE ROW LEVEL SECURITY;

@@ -5,7 +5,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
@@ -34,7 +33,6 @@ public class DailyJobMatchService {
     private final Clock clock;
     private final String settingsUrl;
     private final ZoneId zone;
-    private final LocalTime sendTime;
     private final Duration deliveryWindow;
     private final Duration retryDelay;
     private final int maxRetries;
@@ -44,7 +42,6 @@ public class DailyJobMatchService {
             ResumeRepository resumes, DailyMatchInventory inventory, ObjectMapper mapper,
             Clock clock, @Value("${fairpath.daily-job-match.settings-url}") String settingsUrl,
             @Value("${fairpath.daily-job-match.zone}") String zone,
-            @Value("${fairpath.daily-job-match.send-time}") String sendTime,
             @Value("${fairpath.daily-job-match.delivery-window}") Duration deliveryWindow,
             @Value("${fairpath.daily-job-match.retry-delay}") Duration retryDelay,
             @Value("${fairpath.daily-job-match.max-retries}") int maxRetries,
@@ -58,7 +55,6 @@ public class DailyJobMatchService {
         this.clock = clock;
         this.settingsUrl = settingsUrl;
         this.zone = ZoneId.of(zone);
-        this.sendTime = LocalTime.parse(sendTime);
         this.deliveryWindow = deliveryWindow;
         this.retryDelay = retryDelay;
         this.maxRetries = maxRetries;
@@ -141,17 +137,16 @@ public class DailyJobMatchService {
     }
 
     public void poll() {
-        scheduleDeliveries();
+        expirePendingDeliveries();
         deliverPending();
     }
 
-    public void scheduleDeliveries() {
+    public void expirePendingDeliveries() {
         Instant now = clock.instant();
         jdbc.update("""
                 UPDATE daily_job_match_delivery SET status = 'FAILED'
-                WHERE status = 'PENDING' AND expires_at <= ?
-                """, Timestamp.from(now));
-        enqueueScheduled(now);
+                WHERE status = 'PENDING' AND (expires_at <= ? OR (kind = 'SCHEDULED' AND delivery_date < ?))
+                """, Timestamp.from(now), now.atZone(zone).toLocalDate());
     }
 
     public void deliverPending() {
@@ -170,6 +165,7 @@ public class DailyJobMatchService {
                 SELECT d.user_id, d.delivery_date, d.kind
                 FROM daily_job_match_delivery d JOIN users u ON u.id = d.user_id
                 WHERE d.status = 'PENDING' AND d.available_at <= ? AND d.expires_at > ?
+                    AND (d.kind = 'IMMEDIATE' OR d.delivery_date = ?)
                     AND u.enabled AND u.daily_job_match_enabled
                     AND EXISTS (SELECT 1 FROM resume r WHERE r.user_id = u.id AND r.status = 'ACTIVE')
                     AND EXISTS (
@@ -180,30 +176,7 @@ public class DailyJobMatchService {
                     d.available_at, d.user_id, d.delivery_date, d.kind
                 LIMIT 1
                 """, (rs, row) -> new DeliveryKey(rs.getObject(1, UUID.class), rs.getObject(2, LocalDate.class),
-                rs.getString(3)), Timestamp.from(now), Timestamp.from(now)).stream().findFirst();
-    }
-
-    private void enqueueScheduled(Instant now) {
-        LocalDate date = now.atZone(zone).toLocalDate();
-        Instant scheduled = date.atTime(sendTime).atZone(zone).toInstant();
-        Instant expires = scheduled.plus(deliveryWindow);
-        if (now.isBefore(scheduled) || !now.isBefore(expires)) return;
-
-        jdbc.update("""
-                INSERT INTO daily_job_match_delivery (user_id, delivery_date, kind, available_at, expires_at)
-                SELECT u.id, ?, 'SCHEDULED', ?, ? FROM users u
-                WHERE u.enabled AND u.daily_job_match_enabled AND u.daily_job_match_enabled_at <= ?
-                    AND EXISTS (SELECT 1 FROM resume r WHERE r.user_id = u.id AND r.status = 'ACTIVE')
-                    AND EXISTS (
-                        SELECT 1 FROM daily_job_match_criteria c
-                        WHERE c.user_id = u.id AND (c.salary <> '' OR btrim(c.location) <> '')
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM daily_job_match_delivery d
-                        WHERE d.user_id = u.id AND d.delivery_date = ? AND d.kind = 'SCHEDULED'
-                    )
-                ON CONFLICT (user_id, delivery_date, kind) DO NOTHING
-                """, date, Timestamp.from(scheduled), Timestamp.from(expires), Timestamp.from(scheduled), date);
+                rs.getString(3)), Timestamp.from(now), Timestamp.from(now), now.atZone(zone).toLocalDate()).stream().findFirst();
     }
 
     private Optional<Attempt> claim(DeliveryKey key) {
@@ -214,11 +187,12 @@ public class DailyJobMatchService {
                 FROM users u
                 WHERE d.user_id = ? AND d.delivery_date = ? AND d.kind = ? AND d.status = 'PENDING'
                     AND d.available_at <= ? AND d.expires_at > ?
+                    AND (d.kind = 'IMMEDIATE' OR d.delivery_date = ?)
                     AND u.id = d.user_id AND u.enabled AND u.daily_job_match_enabled
-                RETURNING d.attempts, d.expires_at, u.daily_job_match_enabled_at, d.message_payload::text
+                RETURNING d.attempts, d.expires_at, u.daily_job_match_enabled_at, d.message_payload::text, d.catalog_key
                 """, (rs, row) -> new Attempt(rs.getInt(1), rs.getTimestamp(2).toInstant(),
-                rs.getTimestamp(3).toInstant(), rs.getString(4)), key.userId(), key.date(), key.kind(),
-                Timestamp.from(now), Timestamp.from(now)).stream().findFirst();
+                rs.getTimestamp(3).toInstant(), rs.getString(4), rs.getString(5)), key.userId(), key.date(), key.kind(),
+                Timestamp.from(now), Timestamp.from(now), now.atZone(zone).toLocalDate()).stream().findFirst();
     }
 
     private void prepareAndDeliver(DeliveryKey key, Attempt attempt) {
@@ -233,7 +207,9 @@ public class DailyJobMatchService {
                         WHERE user_id = ? AND delivery_date = ? AND kind = ? AND status = 'FAILED' AND attempts = ?
                         """, mapper.writeValueAsString(payload), key.userId(), key.date(), key.kind(), attempt.count());
             }
-            transactions.executeWithoutResult(tx -> deliver(key, attempt, payload));
+            if (beginHandoff(key, attempt)) {
+                transactions.executeWithoutResult(tx -> deliver(key, attempt, payload));
+            }
         } catch (Exception failure) {
             log.warn("Daily Job Match {} run failed ({})", key.kind(), failure.getClass().getSimpleName());
         }
@@ -272,9 +248,24 @@ public class DailyJobMatchService {
         if (key.kind().equals("IMMEDIATE")) return Optional.of(new Message(saved, null));
         var resume = activeResume(key.userId());
         if (resume.isEmpty()) return Optional.empty();
-        var matches = inventory.rank(key.userId(), resume.get().getS3Key(), saved);
+        var matches = inventory.rank(key.userId(), resume.get().getS3Key(), saved, attempt.catalogKey());
         if (matches.isEmpty()) requeuePreparation(key, attempt);
+        if (matches.filter(List::isEmpty).isPresent() && !attempt.catalogKey().endsWith(":" + key.date())) {
+            finish(key, attempt, "CANCELED", clock.instant(), attempt.expiresAt());
+            return Optional.empty();
+        }
         return matches.map(jobs -> new Message(null, jobs));
+    }
+
+    private boolean beginHandoff(DeliveryKey key, Attempt attempt) {
+        if (key.kind().equals("SCHEDULED") && !key.date().equals(clock.instant().atZone(zone).toLocalDate())) {
+            return false;
+        }
+        // Persist the handoff boundary so an uncertain send cannot be replaced after a crash.
+        return jdbc.update("""
+                UPDATE daily_job_match_delivery SET handoff_started = true
+                WHERE user_id = ? AND delivery_date = ? AND kind = ? AND status = 'FAILED' AND attempts = ?
+                """, key.userId(), key.date(), key.kind(), attempt.count()) == 1;
     }
 
     private void deliver(DeliveryKey key, Attempt attempt, Message message) {
@@ -292,11 +283,10 @@ public class DailyJobMatchService {
                 }, key.userId()).stream().findFirst();
         if (recipient.isEmpty() || !recipient.get().enabledAt().equals(attempt.enabledAt())) return;
         var user = recipient.get();
-        if (key.kind().equals("SCHEDULED")
-                && user.enabledAt().isAfter(key.date().atTime(sendTime).atZone(zone).toInstant())) return;
 
-        Instant now = clock.instant();
         if (activeResume(key.userId()).isEmpty()) return;
+        Instant now = clock.instant();
+        if (key.kind().equals("SCHEDULED") && !key.date().equals(now.atZone(zone).toLocalDate())) return;
         var outcome = EmailDelivery.attempt("Daily Job Match " + key.kind(), () -> {
             if (message.matches() == null) {
                 email.sendDailyJobMatchConfirmation(user.address(), user.name(), settingsUrl, message.criteria());
@@ -322,16 +312,19 @@ public class DailyJobMatchService {
     }
 
     private void finish(DeliveryKey key, Attempt attempt, String status, Instant availableAt, Instant expiresAt) {
+        if (status.equals("PENDING") && key.kind().equals("SCHEDULED")
+                && !key.date().equals(availableAt.atZone(zone).toLocalDate())) return;
         jdbc.update("""
                 UPDATE daily_job_match_delivery
                 SET status = ?, available_at = ?, expires_at = ?
                 WHERE user_id = ? AND delivery_date = ? AND kind = ? AND status = 'FAILED' AND attempts = ?
+                  AND (? <> 'PENDING' OR NOT retry_blocked)
                 """, status, Timestamp.from(availableAt), Timestamp.from(expiresAt),
-                key.userId(), key.date(), key.kind(), attempt.count());
+                key.userId(), key.date(), key.kind(), attempt.count(), status);
     }
 
     private record DeliveryKey(UUID userId, LocalDate date, String kind) {}
     private record Recipient(String address, String name, Instant enabledAt) {}
-    private record Attempt(int count, Instant expiresAt, Instant enabledAt, String payload) {}
+    private record Attempt(int count, Instant expiresAt, Instant enabledAt, String payload, String catalogKey) {}
     private record Message(DailyMatchCriteria criteria, List<DailyMatchInventory.Match> matches) {}
 }

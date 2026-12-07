@@ -28,7 +28,7 @@ public class DailyJobMatchConfiguration {
     // Move to maintenanceScheduler when fairPath-planning #59 introduces it.
     @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = "dailyJobMatchScheduler")
     public void poll() {
-        service.scheduleDeliveries();
+        service.expirePendingDeliveries();
         try {
             workers.execute(service::deliverPending);
         } catch (TaskRejectedException busy) {
@@ -36,10 +36,10 @@ public class DailyJobMatchConfiguration {
         }
     }
 
-    @Scheduled(cron = "${fairpath.daily-job-match.catalog-cron}",
-            zone = "${fairpath.daily-job-match.zone}", scheduler = "dailyJobMatchCatalogScheduler")
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}",
+            scheduler = "dailyJobMatchCatalogScheduler")
     public void refreshCatalog() {
-        inventory.refreshCatalog();
+        inventory.refreshWhenDue();
     }
 
     @Bean

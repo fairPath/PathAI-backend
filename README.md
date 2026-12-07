@@ -248,14 +248,13 @@ and accepted transfers drain. This feature assumes an unversioned résumé bucke
 
 ### 2026-11-28: Daily Job Match
 
-Provision the Daily Job Match schema in Supabase before deploying this backend,
-even when scheduling is disabled. Settings reads the
-criteria table on every request. The upgrade preserves saved salary and radius values
-and removes the deprecated role, keyword, and AI search-term columns. The integration
-tests provision the same schema in disposable PostgreSQL.
+Apply the current Daily Job Match Supabase schema manually before deploying this
+backend, even when scheduling is disabled. Settings reads the criteria table on every
+request. Integration tests provision the schema in disposable PostgreSQL.
 
 Use the same `OPENAI_EMBEDDING_MODEL` on Spring and the AI service. A model change
-triggers a full catalog refresh when the next catalog snapshot is built.
+triggers a full catalog refresh when the next catalog is built. The catalog refresh
+is due at 7 a.m. Eastern by default. Publication queues the digest without a separate send time.
 
 Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
 to shared Supabase. Enable it on the deployment responsible for sending mail and set

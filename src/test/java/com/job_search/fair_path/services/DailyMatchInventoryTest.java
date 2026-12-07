@@ -11,11 +11,14 @@ import java.util.UUID;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.job_search.fair_path.entity.User;
+import com.job_search.fair_path.entity.Resume;
+import com.job_search.fair_path.repository.ResumeRepository;
 import com.job_search.fair_path.repository.UserRepository;
 import com.job_search.fair_path.support.IntegrationTestBase;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -25,6 +28,11 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
     @Autowired DailyMatchInventory inventory;
     @Autowired DailyCatalogScope scope;
     @Autowired UserRepository users;
+    @Autowired ResumeRepository resumes;
+    @Autowired DailyJobMatchService service;
+    @Autowired DailyMatchDeliveryQueue queue;
+    @Autowired EmailService email;
+    @MockitoBean JavaMailSender mail;
     @Autowired JdbcTemplate jdbc;
     @Autowired ObjectMapper json;
     @MockitoBean JobService provider;
@@ -42,18 +50,11 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
     void incrementalRefreshCarriesEligibleJobsForwardEvenAfterTheFullRefreshInterval() {
         at("2026-12-02T12:00:00Z");
         var old = listing("older", "2026-11-27T12:00:00Z");
-        var expiring = listing("expiring", "2026-11-27T12:00:00Z");
-        expiring.put("expires_at", "2026-12-03T11:00:00Z");
+        var aging = listing("aging", "2026-11-27T12:00:00Z");
         var newest = listing("new", "2026-12-03T11:00:00Z");
-        var vector = new java.util.ArrayList<>(Collections.nCopies(1536, 0.0));
-        vector.set(0, 1.0);
-        when(ai.jobs(anyList())).thenAnswer(call -> {
-            List<String> descriptions = call.getArgument(0);
-            return new DailyMatchAiClient.JobVectors(UUID.randomUUID(), "test",
-                    Collections.nCopies(descriptions.size(), vector));
-        });
+        mockEmbeddings();
         when(provider.catalogPage(eq(1), anyInt()))
-                .thenReturn(new JobService.CatalogPage(List.of(old, expiring), 1, 2));
+                .thenReturn(new JobService.CatalogPage(List.of(old, aging), 1, 2));
         inventory.refreshCatalog();
 
         at("2026-12-03T12:00:00Z");
@@ -65,16 +66,14 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
                         listing("after-stop", "2026-12-02T11:59:57Z")), 3, 5));
         inventory.refreshCatalog();
         verify(provider, never()).catalogPage(eq(3), anyInt());
-        assertThat(catalogJobs("2026-12-03")).containsExactlyInAnyOrder("new", "older", "older-2", "older-3");
+        assertThat(catalogJobs()).containsExactlyInAnyOrder("new", "older", "aging", "older-2", "older-3");
         verify(ai, times(3)).jobs(anyList());
-        assertThat(jdbc.queryForList("SELECT job_id FROM daily_job_match_inventory", String.class))
-                .doesNotContain("expiring");
 
         at("2026-12-10T12:00:00Z");
         when(provider.catalogPage(eq(1), anyInt()))
                 .thenReturn(new JobService.CatalogPage(List.of(newest), 1, 1));
         inventory.refreshCatalog();
-        assertThat(catalogJobs("2026-12-10")).containsExactlyInAnyOrder("new", "older-2", "older-3");
+        assertThat(catalogJobs()).containsExactlyInAnyOrder("new", "older-2", "older-3");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_inventory", Integer.class)).isEqualTo(3);
         verify(ai, times(3)).jobs(anyList());
     }
@@ -115,10 +114,211 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
         aiService.verify(0, getRequestedFor(urlPathEqualTo("/other")));
     }
 
-    private List<String> catalogJobs(String date) {
-        return jdbc.queryForList("""
-                SELECT job_id FROM daily_job_match_search_listing WHERE search_key = ?
-                """, String.class, scope.keyPrefix() + date);
+    @Test
+    void partialRefreshKeepsOlderJobsAndQueuesOnlyAfterPublishing() {
+        at("2026-12-01T12:00:00Z");
+        mockEmbeddings();
+        var old = listing("older", "2026-12-01T11:00:00Z");
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(List.of(old), 1, 1));
+        inventory.refreshCatalog();
+
+        at("2026-12-12T12:00:00Z");
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt())).thenAnswer(call -> {
+            assertThat(queuedCatalogs()).isEmpty();
+            assertThat(catalogJobs()).containsExactly("older");
+            return new JobService.CatalogPage(List.of(listing("next", "2026-12-12T11:00:00Z")), 2, 2);
+        });
+        when(provider.catalogPage(eq(2), anyInt())).thenThrow(new ResourceAccessException("synthetic outage"));
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactlyInAnyOrder("older", "next");
+        assertThat(queuedCatalogs()).containsExactly(scope.keyPrefix() + "2026-12-12");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_catalog_stage", Integer.class)).isZero();
+        inventory.refreshWhenDue();
+        assertThat(queuedCatalogs()).hasSize(1);
+    }
+
+    @Test
+    void zeroUsablePagesRetriesOnceThenQueuesAgainstFreshPreviousCatalog() {
+        at("2026-12-01T12:00:00Z");
+        mockEmbeddings();
+        when(provider.catalogPage(eq(1), anyInt()))
+                .thenReturn(new JobService.CatalogPage(List.of(listing("older", "2026-12-01T11:00:00Z")), 1, 1));
+        inventory.refreshWhenDue();
+
+        at("2026-12-02T12:00:00Z");
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(List.of(), 0, 0));
+        inventory.refreshWhenDue();
+        assertThat(queuedCatalogs()).isEmpty();
+        at("2026-12-02T12:14:59Z");
+        inventory.refreshWhenDue();
+        verify(provider, times(2)).catalogPage(eq(1), anyInt());
+
+        at("2026-12-02T12:15:01Z");
+        inventory.refreshWhenDue();
+        assertThat(queuedCatalogs()).containsExactly(scope.keyPrefix() + "2026-12-01");
+        inventory.refreshWhenDue();
+        verify(provider, times(3)).catalogPage(eq(1), anyInt());
+        assertThat(queuedCatalogs()).hasSize(1);
+    }
+
+    @Test
+    void embeddingFailureAfterAUsablePageStillPublishesAndQueues() {
+        at("2026-12-12T12:15:00Z");
+        mockEmbeddings();
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(
+                List.of(listing("usable", "2026-12-12T11:00:00Z")), 2, 2));
+        var rejected = listing("unembedded", "2026-12-12T10:00:00Z").put("description", "Synthetic timeout");
+        when(provider.catalogPage(eq(2), anyInt())).thenReturn(new JobService.CatalogPage(List.of(rejected), 2, 2));
+        doThrow(new com.job_search.fair_path.exceptions.AiServiceException(504,
+                UUID.randomUUID().toString(), "AI_TIMED_OUT", true))
+                .when(ai).jobs(eq(List.of("Synthetic timeout")));
+
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactly("usable");
+        assertThat(queuedCatalogs()).containsExactly(scope.keyPrefix() + "2026-12-12");
+    }
+
+    @Test
+    void missedRefreshCatchesUpAfterSevenAndDoesNotQueueFromAnExpiredFallback() {
+        at("2026-12-01T12:00:00Z");
+        mockEmbeddings();
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(
+                List.of(listing("old", "2026-12-01T11:00:00Z")), 1, 1));
+        inventory.refreshWhenDue();
+
+        at("2026-12-03T11:59:59Z");
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(List.of(), 0, 0));
+        inventory.refreshWhenDue();
+        verify(provider, times(1)).catalogPage(eq(1), anyInt());
+
+        at("2026-12-03T14:00:00Z");
+        inventory.refreshWhenDue();
+        assertThat(queuedCatalogs()).isEmpty();
+
+        at("2026-12-03T14:15:01Z");
+        inventory.refreshWhenDue();
+        assertThat(queuedCatalogs()).isEmpty();
+        inventory.refreshWhenDue();
+        verify(provider, times(3)).catalogPage(eq(1), anyInt());
+        assertThat(catalogJobs()).containsExactly("old");
+    }
+
+    @Test
+    void failedQueueInsertRollsBackPublicationAndKeepsStagedPagesForRecovery() {
+        at("2026-12-01T12:00:00Z");
+        mockEmbeddings();
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt()))
+                .thenReturn(new JobService.CatalogPage(List.of(listing("staged", "2026-12-01T11:00:00Z")), 1, 1));
+        jdbc.execute("ALTER TABLE daily_job_match_delivery ADD CONSTRAINT test_queue_failure CHECK (catalog_key IS NULL)");
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(inventory::refreshWhenDue)
+                    .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+            assertThat(catalogJobs()).isEmpty();
+            assertThat(queuedCatalogs()).isEmpty();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_search WHERE refresh_done",
+                    Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM daily_job_match_catalog_stage", Integer.class))
+                    .isEqualTo(1);
+        } finally {
+            jdbc.execute("ALTER TABLE daily_job_match_delivery DROP CONSTRAINT test_queue_failure");
+        }
+
+        at("2026-12-01T12:10:01Z");
+        inventory.refreshWhenDue();
+        assertThat(catalogJobs()).containsExactly("staged");
+        assertThat(queuedCatalogs()).containsExactly(scope.keyPrefix() + "2026-12-01");
+        verify(provider, times(1)).catalogPage(eq(1), anyInt());
+    }
+
+    @Test
+    void digestWarnsOnlyForPostingsMoreThanSevenDaysOld() throws Exception {
+        at("2026-12-12T12:00:00Z");
+        var message = new jakarta.mail.internet.MimeMessage((jakarta.mail.Session) null);
+        when(mail.createMimeMessage()).thenReturn(message);
+        email.sendDailyJobMatchDigest("test@example.invalid", "Test", "https://example.invalid/dashboard/settings",
+                List.of(
+                    new DailyMatchInventory.Match("fresh", "Fresh", "Company", "City",
+                        "https://example.invalid/fresh", null, null, 90, clock.instant().minus(java.time.Duration.ofDays(6))),
+                    new DailyMatchInventory.Match("old", "Old", "Company", "City",
+                        "https://example.invalid/old", null, null, 90, clock.instant().minus(java.time.Duration.ofDays(8)))));
+        message.saveChanges();
+
+        assertThat(message.getContent().toString()).contains("Posted more than 7 days ago")
+                .containsOnlyOnce("confirm it is still open");
+        verify(mail).send(message);
+    }
+
+    @Test
+    void refreshCancellationBlocksRetryAfterAnInFlightSmtpFailure() throws Exception {
+        at("2026-12-12T12:00:00Z");
+        mockEmbeddings();
+        subscribe();
+        var job = listing("job", "2026-12-12T11:00:00Z").put("salary_min", 100000);
+        when(provider.catalogPage(eq(1), anyInt())).thenReturn(new JobService.CatalogPage(List.of(job), 1, 1));
+        inventory.refreshWhenDue();
+        jdbc.update("UPDATE daily_job_match_delivery SET status = 'CANCELED' WHERE kind = 'IMMEDIATE'");
+        var vector = new java.util.ArrayList<>(Collections.nCopies(1536, 0.0));
+        vector.set(0, 1.0);
+        when(ai.resume("resume.pdf")).thenReturn(
+                new DailyMatchAiClient.ResumeVector(UUID.randomUUID(), "test", vector));
+        when(compatibility.compare(any(), eq("job"), eq("resume.pdf"), anyString()))
+                .thenReturn(new JobComparisonClient.Result(91, List.of(), List.of(), "", List.of(), 90, 92, "Test."));
+        when(mail.createMimeMessage()).thenReturn(new jakarta.mail.internet.MimeMessage((jakarta.mail.Session) null));
+        doAnswer(call -> {
+            queue.cancelForRefresh(java.time.LocalDate.parse("2026-12-12"));
+            throw new org.springframework.mail.MailAuthenticationException(
+                    new jakarta.mail.AuthenticationFailedException("454 Temporary authentication failure"));
+        }).when(mail).send(any(jakarta.mail.internet.MimeMessage.class));
+
+        service.deliverPending();
+
+        assertThat(jdbc.queryForObject("""
+                SELECT status FROM daily_job_match_delivery WHERE kind = 'SCHEDULED'
+                """, String.class)).isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("""
+                SELECT handoff_started AND retry_blocked FROM daily_job_match_delivery WHERE kind = 'SCHEDULED'
+                """, Boolean.class)).isTrue();
+    }
+
+    private void mockEmbeddings() {
+        var vector = new java.util.ArrayList<>(Collections.nCopies(1536, 0.0));
+        vector.set(0, 1.0);
+        when(ai.jobs(anyList())).thenAnswer(call -> {
+            List<String> descriptions = call.getArgument(0);
+            return new DailyMatchAiClient.JobVectors(UUID.randomUUID(), "test",
+                    Collections.nCopies(descriptions.size(), vector));
+        });
+    }
+
+    private void subscribe() {
+        var user = new User("Test", "User", "catalog-user", "catalog@example.invalid", "unused");
+        user.setEnabled(true);
+        user = users.saveAndFlush(user);
+        var resume = new Resume();
+        resume.setUserId(user.getId());
+        resume.setS3Bucket("test");
+        resume.setS3Key("resume.pdf");
+        resume.setFileName("resume.pdf");
+        resume.setStatus(Resume.Status.ACTIVE);
+        resumes.saveAndFlush(resume);
+        service.saveCriteria(user.getId(), new DailyMatchCriteria("$60k+", "", null));
+        service.setEnabled(user.getId(), true);
+    }
+
+    private List<String> queuedCatalogs() {
+        return jdbc.queryForList("SELECT catalog_key FROM daily_job_match_delivery WHERE kind = 'SCHEDULED'",
+                String.class);
+    }
+
+    private List<String> catalogJobs() {
+        return jdbc.queryForList("SELECT job_id FROM daily_job_match_inventory", String.class);
     }
 
     private com.fasterxml.jackson.databind.node.ObjectNode listing(String id, String postedAt) {
@@ -156,7 +356,8 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
         verify(provider).catalogPage(eq(2), anyInt());
         verify(provider, never()).catalogPage(eq(3), anyInt());
         verify(ai, times(1)).jobs(anyList());
-        var firstRun = inventory.rank(user.getId(), "resume.pdf", criteria);
+        String catalogKey = jdbc.queryForObject("SELECT search_key FROM daily_job_match_search", String.class);
+        var firstRun = inventory.rank(user.getId(), "resume.pdf", criteria, catalogKey);
         assertThat(firstRun.orElseThrow()).extracting(DailyMatchInventory.Match::id).containsExactly("job-1");
 
         aiService.stubFor(get(urlPathEqualTo("/geocode"))
@@ -164,23 +365,23 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
                 .willReturn(okJson("{\"results\":[{\"latitude\":40.75,\"longitude\":-73.99}]}")));
         aiService.stubFor(get(urlPathEqualTo("/geocode")).withQueryParam("name", equalTo("90001"))
                 .willReturn(okJson("{\"results\":[{\"latitude\":33.97,\"longitude\":-118.25}]}")));
-        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("", "10001", 25))
+        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("", "10001", 25), catalogKey)
                 .orElseThrow()).hasSize(1);
-        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("", "90001", 25))
+        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("", "90001", 25), catalogKey)
                 .orElseThrow()).isEmpty();
-        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("$140k+", "", null))
+        assertThat(inventory.rank(user.getId(), "resume.pdf", new DailyMatchCriteria("$140k+", "", null), catalogKey)
                 .orElseThrow()).isEmpty();
 
         clock.advance(java.time.Duration.ofHours(24));
         doThrow(new ResourceAccessException("synthetic outage"))
                 .when(provider).catalogPage(eq(1), anyInt());
-        org.junit.jupiter.api.Assertions.assertThrows(ResourceAccessException.class, inventory::refreshCatalog);
-        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria).orElseThrow()).hasSize(1);
+        inventory.refreshCatalog();
+        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria, catalogKey).orElseThrow()).hasSize(1);
         verify(provider, times(3)).catalogPage(eq(1), anyInt());
 
         jdbc.update("INSERT INTO daily_job_match_emailed_job (user_id, job_id) VALUES (?, ?)", user.getId(), "job-1");
-        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria)).isEmpty();
+        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria, catalogKey).orElseThrow()).isEmpty();
         clock.advance(java.time.Duration.ofHours(25));
-        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria)).isEmpty();
+        assertThat(inventory.rank(user.getId(), "resume.pdf", criteria, catalogKey)).isEmpty();
     }
 }
