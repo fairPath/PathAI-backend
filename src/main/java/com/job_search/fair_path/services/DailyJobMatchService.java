@@ -207,9 +207,8 @@ public class DailyJobMatchService {
                         WHERE user_id = ? AND delivery_date = ? AND kind = ? AND status = 'FAILED' AND attempts = ?
                         """, mapper.writeValueAsString(payload), key.userId(), key.date(), key.kind(), attempt.count());
             }
-            if (beginHandoff(key, attempt)) {
-                transactions.executeWithoutResult(tx -> deliver(key, attempt, payload));
-            }
+            beginHandoff(key, attempt).ifPresent(smtpAttempts ->
+                    transactions.executeWithoutResult(tx -> deliver(key, attempt, payload, smtpAttempts)));
         } catch (Exception failure) {
             log.warn("Daily Job Match {} run failed ({})", key.kind(), failure.getClass().getSimpleName());
         }
@@ -257,18 +256,20 @@ public class DailyJobMatchService {
         return matches.map(jobs -> new Message(null, jobs));
     }
 
-    private boolean beginHandoff(DeliveryKey key, Attempt attempt) {
+    private Optional<Integer> beginHandoff(DeliveryKey key, Attempt attempt) {
         if (key.kind().equals("SCHEDULED") && !key.date().equals(clock.instant().atZone(zone).toLocalDate())) {
-            return false;
+            return Optional.empty();
         }
         // Persist the handoff boundary so an uncertain send cannot be replaced after a crash.
-        return jdbc.update("""
-                UPDATE daily_job_match_delivery SET handoff_started = true
+        return jdbc.query("""
+                UPDATE daily_job_match_delivery SET handoff_started = true, smtp_attempts = smtp_attempts + 1
                 WHERE user_id = ? AND delivery_date = ? AND kind = ? AND status = 'FAILED' AND attempts = ?
-                """, key.userId(), key.date(), key.kind(), attempt.count()) == 1;
+                RETURNING smtp_attempts
+                """, (rs, row) -> rs.getInt(1), key.userId(), key.date(), key.kind(), attempt.count())
+                .stream().findFirst();
     }
 
-    private void deliver(DeliveryKey key, Attempt attempt, Message message) {
+    private void deliver(DeliveryKey key, Attempt attempt, Message message, int smtpAttempts) {
         // Hold the user lock through SMTP so opt-out and account deletion serialize with handoff.
         // A preference change or deletion for this user may wait for the mail connection timeouts.
         var recipient = jdbc.query("""
@@ -304,9 +305,9 @@ public class DailyJobMatchService {
                 }
             }
             finish(key, attempt, "SENT", now, attempt.expiresAt());
-        } else if (outcome == EmailDelivery.Outcome.RETRYABLE_FAILURE && attempt.count() <= maxRetries) {
+        } else if (outcome == EmailDelivery.Outcome.RETRYABLE_FAILURE && smtpAttempts <= maxRetries) {
             Instant retryAt = clock.instant().plus(retryDelay);
-            Instant expires = attempt.payload() == null ? now.plus(deliveryWindow) : attempt.expiresAt();
+            Instant expires = smtpAttempts == 1 ? now.plus(deliveryWindow) : attempt.expiresAt();
             if (retryAt.isBefore(expires)) finish(key, attempt, "PENDING", retryAt, expires);
         }
     }

@@ -284,9 +284,9 @@ The catalog and delivery queue use `JdbcTemplate`, so Hibernate does not create
 their tables. For a fresh database with the core `public.users` table and no
 Daily Job Match tables, run this setup in the Supabase SQL Editor.
 
-**Shared Supabase:** Verified on December 9, 2026 that the current schema is in
-place. The development data was cleared before the schema change, so no data
-migration or further SQL is needed there.
+The existing delivery table in shared Supabase needs the `smtp_attempts` column
+before deployment. Preparation and SMTP each get the configured retry limit.
+[SQL for the existing table](https://github.com/fairPath/PathAI-backend/pull/46)
 
 ```sql
 BEGIN;
@@ -307,6 +307,7 @@ CREATE TABLE public.daily_job_match_delivery (
     status text NOT NULL DEFAULT 'PENDING'
         CHECK (status IN ('PENDING', 'SENT', 'FAILED', 'CANCELED')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    smtp_attempts integer NOT NULL DEFAULT 0 CHECK (smtp_attempts >= 0),
     message_payload jsonb,
     catalog_key text,
     handoff_started boolean NOT NULL DEFAULT false,

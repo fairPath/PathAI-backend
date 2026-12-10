@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
 );
 
 ALTER TABLE public.daily_job_match_delivery
+    ADD COLUMN IF NOT EXISTS smtp_attempts integer NOT NULL DEFAULT 0 CHECK (smtp_attempts >= 0),
     ADD COLUMN IF NOT EXISTS message_payload jsonb,
     ADD COLUMN IF NOT EXISTS catalog_key text,
     ADD COLUMN IF NOT EXISTS handoff_started boolean NOT NULL DEFAULT false,

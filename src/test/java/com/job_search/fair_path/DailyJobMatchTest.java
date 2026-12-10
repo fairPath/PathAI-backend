@@ -82,6 +82,45 @@ class DailyJobMatchTest extends IntegrationTestBase {
     }
 
     @Test
+    void preparationRetriesDoNotConsumeSmtpRetries() throws Exception {
+        at("2026-11-28T12:00:00Z");
+        var subscriber = user("independent-retries");
+        service.setEnabled(subscriber.getId(), true);
+        service.poll();
+
+        when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(CATALOG_KEY)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(List.of()));
+        doThrow(authFailure("454 Temporary authentication failure"))
+                .when(mail).sendDailyJobMatchDigest(eq(subscriber.getEmail()), anyString(), anyString(), any());
+        at("2026-11-28T14:05:00Z");
+        queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
+
+        for (int retry = 0; retry < 3; retry++) {
+            service.poll();
+            assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
+            clock.advance(Duration.ofMinutes(15));
+        }
+        verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
+
+        for (int retry = 0; retry < 3; retry++) {
+            service.poll();
+            assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
+            clock.advance(Duration.ofMinutes(15));
+        }
+        service.poll();
+
+        assertThat(status(subscriber, "SCHEDULED")).isEqualTo("FAILED");
+        assertThat(jdbc.queryForMap("""
+                SELECT attempts, smtp_attempts FROM daily_job_match_delivery WHERE user_id = ? AND kind = 'SCHEDULED'
+                """, subscriber.getId())).containsEntry("attempts", 7).containsEntry("smtp_attempts", 4);
+        verify(inventory, times(4)).rank(eq(subscriber.getId()), anyString(), any(), eq(CATALOG_KEY));
+        verify(mail, times(4)).sendDailyJobMatchDigest(eq(subscriber.getEmail()), anyString(), anyString(), any());
+    }
+
+    @Test
     void rejectsEmptyPreferencesAndRequiresSavedCriteriaToSubscribe() {
         var user = user("no-filters");
         jdbc.update("DELETE FROM daily_job_match_criteria WHERE user_id = ?", user.getId());
