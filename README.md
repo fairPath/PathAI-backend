@@ -257,6 +257,12 @@ polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
 after the deadline. Fresh and fallback digests can only be queued before the
 deadline. Deliveries already queued follow their existing expiry and retry rules.
 
+The catalog covers the New York area only, by design. Its default scope is New
+York City within 100 miles. Use `fairpath.daily-job-match.catalog-location` and
+`fairpath.daily-job-match.catalog-radius-miles` in `application.properties` to
+change that coverage. A valid U.S. location preference can return zero matches
+if its radius falls outside the catalog.
+
 The catalog uses Adzuna title-only searches for software-engineering roles.
 Set the comma-separated `fairpath.daily-job-match.catalog-title-keywords` list in
 `application.properties`. Each phrase is searched with the configured location,
