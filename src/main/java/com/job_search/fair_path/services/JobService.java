@@ -126,15 +126,17 @@ public class JobService {
         return jobs;
     }
 
-    CatalogPage catalogPage(int page, int limit) {
+    CatalogPage catalogPage(int page, int limit, String titleKeyword) {
         var uri = org.springframework.web.util.UriComponentsBuilder
                 .fromUriString(adzunaApiUrl.substring(0, adzunaApiUrl.lastIndexOf('/') + 1) + page)
                 .queryParam("app_id", "{id}").queryParam("app_key", "{key}")
                 .queryParam("results_per_page", limit).queryParam("sort_by", "date")
                 .queryParam("max_days_old", catalogScope.maxDaysOld)
+                .queryParam("title_only", "{title}")
                 .queryParam("where", "{location}")
                 .queryParam("distance", Math.round(catalogScope.radiusMiles * 1.609344));
-        var variables = Map.of("id", appId, "key", appKey, "location", catalogScope.location);
+        var variables = Map.of("id", appId, "key", appKey, "location", catalogScope.location,
+                "title", titleKeyword);
         JsonNode response = dailyJobMatchRestTemplate.getForObject(uri.encode().buildAndExpand(variables).toUri(), JsonNode.class);
         if (response == null || !response.path("results").isArray()) {
             throw new IllegalStateException("Job provider returned an invalid search response");

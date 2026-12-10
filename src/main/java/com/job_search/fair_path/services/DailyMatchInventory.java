@@ -275,15 +275,29 @@ public class DailyMatchInventory {
     }
 
     private boolean scan(RefreshClaim claim, Instant cutoff) {
-        var first = providerPage(1);
-        if (first.listings().isEmpty()) return false;
+        boolean complete = true;
+        for (String titleKeyword : scope.titleKeywords) {
+            try {
+                if (!scanRole(claim, cutoff, titleKeyword)) complete = false;
+            } catch (RestClientException failure) {
+                log.warn("Daily Job Match Adzuna search for {} stopped ({})", titleKeyword,
+                        failure.getClass().getSimpleName());
+                complete = false;
+            }
+        }
+        return complete;
+    }
+
+    private boolean scanRole(RefreshClaim claim, Instant cutoff, String titleKeyword) {
+        var first = providerPage(1, titleKeyword);
+        if (first.listings().isEmpty()) return first.count() <= 0 && first.pageCount() <= 0;
         long last = first.pageCount() >= 0 ? first.pageCount()
                 : 1 + (first.count() - 1) / first.listings().size();
         if (last < 1 || last > Integer.MAX_VALUE) throw new IllegalStateException("Catalog page count is out of range");
         int consecutiveOlder = 0;
         List<String> previousPageIds = List.of();
         for (long page = 1; page <= last; page++) {
-            var result = page == 1 ? first : providerPage((int) page);
+            var result = page == 1 ? first : providerPage((int) page, titleKeyword);
             var listings = result.listings();
             if (listings.isEmpty()) return false;
             var pageIds = listings.stream().map(job -> job.path("id").asText()).sorted().toList();
@@ -302,9 +316,9 @@ public class DailyMatchInventory {
                     }
                 }
             }
-            if (!stagePage(claim, listings)) return false;
+            if (!stagePage(claim, listings)) throw new IllegalStateException("Catalog refresh lost its claim");
             if (consecutiveOlder == olderListingStopCount) return true;
-            if (page % 25 == 0) log.info("Daily Job Match catalog processed {} of {} provider pages", page, last);
+            if (page % 25 == 0) log.info("Daily Job Match catalog processed {} of {} pages for {}", page, last, titleKeyword);
         }
         return true;
     }
@@ -336,7 +350,7 @@ public class DailyMatchInventory {
                     LEFT JOIN daily_job_match_inventory i ON i.job_id = s.job_id AND i.embedding_model = s.embedding_model
                     WHERE s.search_key = ?
                     ON CONFLICT (job_id) DO UPDATE SET
-                        latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, fully_remote = EXCLUDED.fully_remote,
+                        title = EXCLUDED.title, latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, fully_remote = EXCLUDED.fully_remote,
                         description = EXCLUDED.description, embedding_model = EXCLUDED.embedding_model,
                         embedding = EXCLUDED.embedding
                     WHERE daily_job_match_inventory.embedding_model <> EXCLUDED.embedding_model OR ?
@@ -393,22 +407,22 @@ public class DailyMatchInventory {
         return timestamp == null ? null : timestamp.toInstant();
     }
 
-    private JobService.CatalogPage providerPage(int page) {
+    private JobService.CatalogPage providerPage(int page, String titleKeyword) {
         try {
-            return provider.catalogPage(page, providerLimit);
+            return provider.catalogPage(page, providerLimit, titleKeyword);
         } catch (RestClientResponseException failure) {
             if (!failure.getStatusCode().is5xxServerError() && failure.getStatusCode().value() != 429) throw failure;
         } catch (RestClientException | IllegalStateException transientFailure) {
             // One retry for an unavailable or malformed provider response.
         }
-        return provider.catalogPage(page, providerLimit);
+        return provider.catalogPage(page, providerLimit, titleKeyword);
     }
 
     private boolean stagePage(RefreshClaim claim, List<JsonNode> page) {
         var listings = new LinkedHashMap<String, Listing>();
         page.stream().map(this::listing).flatMap(Optional::stream)
                 .forEach(job -> listings.putIfAbsent(job.id(), job));
-        if (listings.isEmpty()) return false;
+        if (listings.isEmpty()) return renewClaim(claim);
         var vectorsByJob = new java.util.HashMap<String, String>();
         var named = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc);
         var existing = new java.util.HashSet<>(named.queryForList("""
@@ -427,14 +441,7 @@ public class DailyMatchInventory {
             }
         }
         return Boolean.TRUE.equals(transactions.execute(tx -> {
-            Instant now = clock.instant();
-            if (!claim.key().equals(scope.keyPrefix() + now.atZone(zone).toLocalDate())) return false;
-            Instant until = now.plus(claimLease);
-            if (jdbc.update("""
-                    UPDATE daily_job_match_search SET claim_until = ?, retry_at = ?
-                    WHERE search_key = ? AND claim_token = ? AND NOT refresh_done AND claim_until > ?
-                    """, Timestamp.from(until), Timestamp.from(until.plus(refreshRetryDelay)),
-                    claim.key(), claim.token(), Timestamp.from(now)) != 1) return false;
+            if (!renewClaim(claim)) return false;
             List<Object[]> rows = listings.values().stream().map(job -> new Object[]{
                     claim.key(), job.id(), job.title(), job.company(), job.location(), job.url(), job.description(),
                     job.salaryMin(), job.salaryMax(), Timestamp.from(job.postedAt()),
@@ -450,6 +457,17 @@ public class DailyMatchInventory {
                     """, rows);
             return true;
         }));
+    }
+
+    private boolean renewClaim(RefreshClaim claim) {
+        Instant now = clock.instant();
+        if (!claim.key().equals(scope.keyPrefix() + now.atZone(zone).toLocalDate())) return false;
+        Instant until = now.plus(claimLease);
+        return jdbc.update("""
+                UPDATE daily_job_match_search SET claim_until = ?, retry_at = ?
+                WHERE search_key = ? AND claim_token = ? AND NOT refresh_done AND claim_until > ?
+                """, Timestamp.from(until), Timestamp.from(until.plus(refreshRetryDelay)),
+                claim.key(), claim.token(), Timestamp.from(now)) == 1;
     }
 
     public void validateLocation(String location) {
@@ -469,7 +487,7 @@ public class DailyMatchInventory {
         String title = node.path("title").asText();
         String description = node.path("description").asText();
         String url = node.path("redirect_url").asText();
-        if (id.isBlank() || id.length() > 200 || title.isBlank() || description.isBlank()
+        if (id.isBlank() || id.length() > 200 || !scope.matchesTitle(title) || description.isBlank()
                 || !(url.startsWith("https://") || url.startsWith("http://"))) return Optional.empty();
         Instant postedAt = Instant.parse(node.path("created").asText());
         return Optional.of(new Listing(id, title, node.path("company").path("display_name").asText(),

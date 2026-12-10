@@ -254,6 +254,12 @@ Use the same `OPENAI_EMBEDDING_MODEL` on Spring and the AI service. A model chan
 triggers a full catalog refresh when the next catalog is built. The catalog refresh
 is due at 7 a.m. Eastern by default. Publication queues the digest without a separate send time.
 
+The catalog uses Adzuna title-only searches for software-engineering roles.
+Set the comma-separated `fairpath.daily-job-match.catalog-title-keywords` list in
+`application.properties`. Each phrase is searched with the configured location,
+radius, and listing age. Catalog jobs must have one of the phrases in their title.
+Changing the list starts a new catalog scope.
+
 Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
 to shared Supabase. Enable it on the deployment responsible for sending mail and set
 `env` to the public frontend origin so email links open the deployed Settings page.
