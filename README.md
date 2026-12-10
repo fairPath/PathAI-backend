@@ -248,7 +248,7 @@ and accepted transfers drain. This feature assumes an unversioned résumé bucke
 
 ### 2026-11-28: Daily Job Match
 
-Provision or verify the schema in the [catalog cutover entry](#2026-12-09-catalog-triggered-daily-job-match-backend-pr-46) below.
+Provision or verify the schema in the [catalog schema setup](#2026-12-09-catalog-triggered-daily-job-match-backend-pr-46) below.
 
 Use the same `OPENAI_EMBEDDING_MODEL` on Spring and the AI service. A model change
 triggers a full catalog refresh when the next catalog is built. The catalog refresh
@@ -262,22 +262,17 @@ introduces the shared scheduler.
 
 #### 2026-12-09: Catalog-triggered Daily Job Match (backend PR #46)
 
-The catalog and delivery queue use `JdbcTemplate`, so Hibernate does not provision
-their schema. Before deploying to a database without this schema, stop the backends
-using it and run the transaction below in the Supabase SQL Editor. It supports
-both the pre-catalog schema and the interim schema with `daily_job_match_search_listing`.
+The catalog and delivery queue use `JdbcTemplate`, so Hibernate does not create
+their tables. For a fresh database with the core `public.users` table and no
+Daily Job Match tables, run this setup in the Supabase SQL Editor.
 
-The interim upgrade copies coordinates from the latest published catalog, keeps its
-embeddings, removes inventory outside that catalog, and drops the old membership
-table. It cancels legacy queued digests without a catalog reference and preserves
-prior attempts and sent history.
-
-**Shared Supabase:** The schema was verified on December 9, 2026. The staging table
-and new columns are present, and the legacy membership table and inventory expiry
-column have been removed. No further SQL is needed there for this change.
+**Shared Supabase:** Verified on December 9, 2026 that the current schema is in
+place. The development data was cleared before the schema change, so no data
+migration or further SQL is needed there.
 
 ```sql
 BEGIN;
+
 CREATE SCHEMA IF NOT EXISTS extensions;
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
 
@@ -285,7 +280,7 @@ ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS daily_job_match_enabled boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS daily_job_match_enabled_at timestamptz;
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
+CREATE TABLE public.daily_job_match_delivery (
     user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     delivery_date date NOT NULL,
     kind text NOT NULL CHECK (kind IN ('IMMEDIATE', 'SCHEDULED')),
@@ -294,68 +289,34 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
     status text NOT NULL DEFAULT 'PENDING'
         CHECK (status IN ('PENDING', 'SENT', 'FAILED', 'CANCELED')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    message_payload jsonb,
+    catalog_key text,
+    handoff_started boolean NOT NULL DEFAULT false,
+    retry_blocked boolean NOT NULL DEFAULT false,
     PRIMARY KEY (user_id, delivery_date, kind)
 );
 
-ALTER TABLE public.daily_job_match_delivery
-    ADD COLUMN IF NOT EXISTS message_payload jsonb,
-    ADD COLUMN IF NOT EXISTS catalog_key text,
-    ADD COLUMN IF NOT EXISTS retry_blocked boolean NOT NULL DEFAULT false;
-
--- Preserve occupied legacy delivery slots before recording new SMTP handoffs.
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = 'daily_job_match_delivery'
-          AND column_name = 'handoff_started'
-    ) THEN
-        ALTER TABLE public.daily_job_match_delivery
-            ADD COLUMN handoff_started boolean NOT NULL DEFAULT false;
-
-        UPDATE public.daily_job_match_delivery SET handoff_started = true
-        WHERE attempts > 0 OR status = 'SENT';
-
-        UPDATE public.daily_job_match_delivery SET status = 'CANCELED'
-        WHERE kind = 'SCHEDULED' AND status = 'PENDING' AND catalog_key IS NULL;
-    END IF;
-END;
-$$;
-
-CREATE INDEX IF NOT EXISTS daily_job_match_delivery_pending_idx
+CREATE INDEX daily_job_match_delivery_pending_idx
     ON public.daily_job_match_delivery (available_at)
     WHERE status = 'PENDING';
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_criteria (
+CREATE TABLE public.daily_job_match_criteria (
     user_id uuid PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
     salary text NOT NULL DEFAULT '',
     location text NOT NULL DEFAULT '',
-    radius_miles integer
-);
-
-ALTER TABLE public.daily_job_match_criteria
-    DROP CONSTRAINT IF EXISTS daily_job_match_criteria_present_check,
-    DROP CONSTRAINT IF EXISTS daily_job_match_criteria_salary_values_check,
-    DROP CONSTRAINT IF EXISTS daily_job_match_criteria_radius_check,
-    ADD COLUMN IF NOT EXISTS salary text NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS location text NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS radius_miles integer,
-    DROP COLUMN IF EXISTS role,
-    DROP COLUMN IF EXISTS keyword,
-    DROP COLUMN IF EXISTS ai_search_terms;
-
-ALTER TABLE public.daily_job_match_criteria
-    ADD CONSTRAINT daily_job_match_criteria_salary_values_check CHECK (
+    radius_miles integer,
+    CONSTRAINT daily_job_match_criteria_salary_values_check CHECK (
         salary IN ('', '$40k+', '$60k+', '$80k+', '$100k+', '$120k+', '$140k+', '$160k+', '$180k+')
     ),
-    ADD CONSTRAINT daily_job_match_criteria_radius_check CHECK (
+    CONSTRAINT daily_job_match_criteria_radius_check CHECK (
         (location = '' AND radius_miles IS NULL)
         OR (location <> '' AND radius_miles IS NOT NULL AND radius_miles IN (5, 10, 25, 50, 100))
     ),
-    ADD CONSTRAINT daily_job_match_criteria_present_check
-        CHECK (salary <> '' OR btrim(location) <> '') NOT VALID;
+    CONSTRAINT daily_job_match_criteria_present_check
+        CHECK (salary <> '' OR btrim(location) <> '')
+);
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_inventory (
+CREATE TABLE public.daily_job_match_inventory (
     job_id text PRIMARY KEY,
     title text NOT NULL,
     company text NOT NULL,
@@ -372,68 +333,19 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_inventory (
     embedding extensions.vector(1536) NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_search (
+CREATE TABLE public.daily_job_match_search (
     search_key text PRIMARY KEY,
-    refreshed_at timestamptz NOT NULL
+    refreshed_at timestamptz NOT NULL,
+    refresh_started_at timestamptz,
+    full_refresh_started_at timestamptz,
+    refresh_attempts integer NOT NULL DEFAULT 0,
+    refresh_done boolean NOT NULL DEFAULT false,
+    retry_at timestamptz,
+    claim_token uuid,
+    claim_until timestamptz
 );
 
-ALTER TABLE public.daily_job_match_search
-    ADD COLUMN IF NOT EXISTS refresh_started_at timestamptz,
-    ADD COLUMN IF NOT EXISTS full_refresh_started_at timestamptz,
-    ADD COLUMN IF NOT EXISTS refresh_attempts integer NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS refresh_done boolean NOT NULL DEFAULT false,
-    ADD COLUMN IF NOT EXISTS retry_at timestamptz,
-    ADD COLUMN IF NOT EXISTS claim_token uuid,
-    ADD COLUMN IF NOT EXISTS claim_until timestamptz;
-
--- On upgrades, retain the latest published catalog and its embeddings.
-ALTER TABLE public.daily_job_match_inventory
-    ADD COLUMN IF NOT EXISTS latitude double precision,
-    ADD COLUMN IF NOT EXISTS longitude double precision,
-    ADD COLUMN IF NOT EXISTS fully_remote boolean NOT NULL DEFAULT false;
-
-DO $$
-DECLARE
-    active_key text;
-BEGIN
-    IF to_regclass('public.daily_job_match_search_listing') IS NULL THEN
-        RETURN;
-    END IF;
-
-    SELECT s.search_key INTO active_key
-    FROM public.daily_job_match_search s
-    WHERE s.refreshed_at > 'epoch'::timestamptz
-    ORDER BY s.refreshed_at DESC, s.search_key DESC
-    LIMIT 1;
-
-    IF active_key IS NOT NULL AND EXISTS (
-        SELECT 1 FROM public.daily_job_match_search_listing WHERE search_key = active_key
-    ) THEN
-        UPDATE public.daily_job_match_inventory i
-        SET latitude = l.latitude, longitude = l.longitude, fully_remote = l.fully_remote
-        FROM public.daily_job_match_search_listing l
-        WHERE l.search_key = active_key AND l.job_id = i.job_id;
-
-        DELETE FROM public.daily_job_match_inventory i
-        WHERE NOT EXISTS (
-            SELECT 1 FROM public.daily_job_match_search_listing l
-            WHERE l.search_key = active_key AND l.job_id = i.job_id
-        );
-    ELSE
-        DELETE FROM public.daily_job_match_search WHERE refreshed_at > 'epoch'::timestamptz;
-    END IF;
-    -- The new scheduler cannot recover draft claims without a claim token.
-    DELETE FROM public.daily_job_match_search WHERE refreshed_at = 'epoch'::timestamptz;
-    DROP TABLE public.daily_job_match_search_listing;
-END;
-$$;
-
-ALTER TABLE public.daily_job_match_inventory DROP COLUMN IF EXISTS expires_at;
-
-UPDATE public.daily_job_match_search SET refresh_done = true
-WHERE refreshed_at > 'epoch'::timestamptz AND NOT refresh_done;
-
-CREATE TABLE IF NOT EXISTS public.daily_job_match_catalog_stage (
+CREATE TABLE public.daily_job_match_catalog_stage (
     LIKE public.daily_job_match_inventory INCLUDING DEFAULTS,
     search_key text NOT NULL REFERENCES public.daily_job_match_search(search_key) ON DELETE CASCADE,
     PRIMARY KEY (search_key, job_id)
@@ -441,7 +353,7 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_catalog_stage (
 
 ALTER TABLE public.daily_job_match_catalog_stage ALTER COLUMN embedding DROP NOT NULL;
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_emailed_job (
+CREATE TABLE public.daily_job_match_emailed_job (
     user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     job_id text NOT NULL,
     PRIMARY KEY (user_id, job_id)
