@@ -32,6 +32,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.mail.MailAuthenticationException;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class DailyJobMatchTest extends IntegrationTestBase {
     private static final LocalDate CATALOG_DATE = LocalDate.parse("2026-11-28");
@@ -53,8 +54,10 @@ class DailyJobMatchTest extends IntegrationTestBase {
     @Test
     void unresolvedLocationDoesNotReplaceSavedCriteria() {
         var subscriber = user("unresolved-location");
-        doThrow(new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY))
-                .when(inventory).validateLocation("No such city");
+        doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        }).when(inventory).validateLocation("No such city");
         assertThatThrownBy(() -> service.saveCriteria(subscriber.getId(),
                 new DailyMatchCriteria("", "No such city", 25)))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
@@ -67,17 +70,17 @@ class DailyJobMatchTest extends IntegrationTestBase {
         at("2026-11-28T12:00:00Z");
         var subscriber = user("catalog-retry");
         service.setEnabled(subscriber.getId(), true);
-        service.poll();
+        poll();
 
         when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(CATALOG_KEY)))
                 .thenReturn(Optional.empty()).thenReturn(Optional.of(List.of()));
         at("2026-11-28T14:05:00Z");
         queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
-        service.poll();
+        poll();
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
 
         at("2026-11-28T14:21:00Z");
-        service.poll();
+        poll();
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("SENT");
     }
 
@@ -86,7 +89,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         at("2026-11-28T12:00:00Z");
         var subscriber = user("independent-retries");
         service.setEnabled(subscriber.getId(), true);
-        service.poll();
+        poll();
 
         when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(CATALOG_KEY)))
                 .thenReturn(Optional.empty())
@@ -99,18 +102,18 @@ class DailyJobMatchTest extends IntegrationTestBase {
         queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
 
         for (int retry = 0; retry < 3; retry++) {
-            service.poll();
+            poll();
             assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
             clock.advance(Duration.ofMinutes(15));
         }
         verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
 
         for (int retry = 0; retry < 3; retry++) {
-            service.poll();
+            poll();
             assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
             clock.advance(Duration.ofMinutes(15));
         }
-        service.poll();
+        poll();
 
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("FAILED");
         assertThat(jdbc.queryForMap("""
@@ -156,11 +159,11 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), true);
         service.setEnabled(user.getId(), true);
         assertThat(status(user, "IMMEDIATE")).isEqualTo("PENDING");
-        service.poll();
+        poll();
 
         service.setEnabled(user.getId(), false);
         service.setEnabled(user.getId(), true);
-        service.poll();
+        poll();
 
         assertThat(service.isEnabled(user.getId())).isTrue();
         assertThat(status(user, "IMMEDIATE")).isEqualTo("SENT");
@@ -175,7 +178,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), false);
 
         at("2026-11-28T14:15:00Z");
-        service.poll();
+        poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("CANCELED");
         assertThat(deliveries(user.getId(), "SCHEDULED")).isZero();
@@ -188,12 +191,12 @@ class DailyJobMatchTest extends IntegrationTestBase {
         var early = user("early");
         var late = user("late");
         service.setEnabled(early.getId(), true);
-        service.poll();
+        poll();
 
         at("2026-11-28T14:15:00Z");
         queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
         service.setEnabled(late.getId(), true);
-        service.poll();
+        poll();
 
         assertThat(status(early, "SCHEDULED")).isEqualTo("SENT");
         assertThat(status(late, "IMMEDIATE")).isEqualTo("SENT");
@@ -212,12 +215,12 @@ class DailyJobMatchTest extends IntegrationTestBase {
 
         service.setEnabled(temporary.getId(), true);
         service.setEnabled(permanent.getId(), true);
-        service.poll();
+        poll();
         assertThat(status(temporary, "IMMEDIATE")).isEqualTo("PENDING");
         assertThat(status(permanent, "IMMEDIATE")).isEqualTo("FAILED");
 
         at("2026-11-28T12:16:00Z");
-        service.poll();
+        poll();
         assertThat(status(temporary, "IMMEDIATE")).isEqualTo("SENT");
         verify(mail, times(2)).sendDailyJobMatchConfirmation(eq(temporary.getEmail()), anyString(), anyString(), any());
         verify(mail).sendDailyJobMatchConfirmation(eq(permanent.getEmail()), anyString(), anyString(), any());
@@ -230,7 +233,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         service.setEnabled(user.getId(), true);
 
         at("2026-11-28T15:01:00Z");
-        service.poll();
+        poll();
 
         assertThat(status(user, "IMMEDIATE")).isEqualTo("FAILED");
         assertThat(deliveries(user.getId(), "SCHEDULED")).isZero();
@@ -245,7 +248,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
         var welcome = user("new-welcome");
         service.setEnabled(first.getId(), true);
         service.setEnabled(second.getId(), true);
-        service.poll();
+        poll();
         clearInvocations(mail);
 
         var firstScheduled = jdbc.queryForObject("""
@@ -259,7 +262,7 @@ class DailyJobMatchTest extends IntegrationTestBase {
 
         at("2026-11-28T14:15:00Z");
         queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
-        service.poll();
+        poll();
 
         var order = inOrder(mail);
         order.verify(mail).sendDailyJobMatchDigest(eq(firstScheduled), anyString(), anyString(), any());
@@ -273,12 +276,12 @@ class DailyJobMatchTest extends IntegrationTestBase {
         at("2026-11-29T04:45:00Z");
         var subscriber = user("midnight");
         service.setEnabled(subscriber.getId(), true);
-        service.poll();
+        poll();
         queue.enqueue(CATALOG_DATE, CATALOG_KEY, clock.instant());
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("PENDING");
 
         at("2026-11-29T05:00:00Z");
-        service.poll();
+        poll();
 
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("FAILED");
         verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
@@ -289,16 +292,21 @@ class DailyJobMatchTest extends IntegrationTestBase {
         at("2026-11-28T14:00:00Z");
         var subscriber = user("empty-fallback");
         service.setEnabled(subscriber.getId(), true);
-        service.poll();
+        poll();
         String fallback = "test-catalog:2026-11-27";
         when(inventory.rank(eq(subscriber.getId()), anyString(), any(), eq(fallback)))
                 .thenReturn(Optional.of(List.of()));
 
         queue.enqueue(CATALOG_DATE, fallback, clock.instant());
-        service.poll();
+        poll();
 
         assertThat(status(subscriber, "SCHEDULED")).isEqualTo("CANCELED");
         verify(mail, never()).sendDailyJobMatchDigest(anyString(), anyString(), anyString(), any());
+    }
+
+    private void poll() {
+        service.expirePendingDeliveries();
+        service.deliverPending();
     }
 
     private void at(String instant) {

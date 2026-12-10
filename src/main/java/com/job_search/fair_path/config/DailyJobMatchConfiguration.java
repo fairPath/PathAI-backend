@@ -2,6 +2,7 @@ package com.job_search.fair_path.config;
 
 import com.job_search.fair_path.services.DailyJobMatchService;
 import com.job_search.fair_path.services.DailyMatchInventory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.task.TaskRejectedException;
@@ -19,7 +20,7 @@ public class DailyJobMatchConfiguration {
     private final ThreadPoolTaskExecutor workers;
 
     public DailyJobMatchConfiguration(DailyJobMatchService service, DailyMatchInventory inventory,
-            @org.springframework.beans.factory.annotation.Qualifier("dailyJobMatchExecutor") ThreadPoolTaskExecutor workers) {
+            @Qualifier("dailyJobMatchExecutor") ThreadPoolTaskExecutor workers) {
         this.service = service;
         this.inventory = inventory;
         this.workers = workers;

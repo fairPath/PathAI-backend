@@ -4,37 +4,46 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.sql.Timestamp;
 import java.time.Clock;
-import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.job_search.fair_path.exceptions.AiServiceException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.client.RestTemplateBuilder;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.DefaultUriBuilderFactory;
 import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
+import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class DailyMatchInventory {
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(DailyMatchInventory.class);
+    private static final Logger log = LoggerFactory.getLogger(DailyMatchInventory.class);
+    private static final int CATALOG_REFRESH_LOCK = 732019413;
     private static final Pattern REMOTE = Pattern.compile("\\b(remote|work from home|work-from-home)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern HYBRID = Pattern.compile("\\bhybrid\\b", Pattern.CASE_INSENSITIVE);
 
@@ -51,13 +60,14 @@ public class DailyMatchInventory {
     private final LocalTime catalogTime;
     private final LocalTime catalogDeadline;
     private final Duration claimLease;
+    private final int maxRefreshAttempts;
     private final Duration refreshRetryDelay;
     private final boolean periodicFullRefreshEnabled;
     private final Duration fullRefreshInterval;
     private final int olderListingStopCount;
     private final ZoneId zone;
     private final String geocodingRequestTemplate;
-    private final String embeddingModel;
+    private final DailyMatchEmbeddingSettings embedding;
     private final RestTemplate geocoder;
     private final int providerLimit;
     private final int shortlistLimit;
@@ -66,17 +76,17 @@ public class DailyMatchInventory {
 
     DailyMatchInventory(JdbcTemplate jdbc, TransactionTemplate transactions, JobService provider, DailyCatalogScope scope,
             DailyMatchAiClient ai, JobComparisonClient compatibility, AiRequestExecution execution, Clock clock,
-            RestTemplateBuilder builder, DailyMatchDeliveryQueue deliveryQueue,
+            RestTemplateBuilder builder, DailyMatchDeliveryQueue deliveryQueue, DailyMatchEmbeddingSettings embedding,
             @Value("${fairpath.daily-job-match.catalog-time}") String catalogTime,
             @Value("${fairpath.daily-job-match.catalog-deadline}") String catalogDeadline,
             @Value("${fairpath.daily-job-match.catalog-claim-lease}") Duration claimLease,
+            @Value("${fairpath.daily-job-match.catalog-max-attempts}") int maxRefreshAttempts,
             @Value("${fairpath.daily-job-match.retry-delay}") Duration refreshRetryDelay,
             @Value("${fairpath.daily-job-match.inventory-max-age}") Duration freshness,
             @Value("${fairpath.daily-job-match.catalog-periodic-full-refresh-enabled}") boolean periodicFullRefreshEnabled,
             @Value("${fairpath.daily-job-match.catalog-full-refresh-interval}") Duration fullRefreshInterval,
             @Value("${fairpath.daily-job-match.catalog-older-listing-stop-count}") int olderListingStopCount,
             @Value("${fairpath.daily-job-match.zone}") String zone,
-            @Value("${fairpath.daily-job-match.embedding-model}") String embeddingModel,
             @Value("${fairpath.daily-job-match.geocoding-url}") String geocodingUrl,
             @Value("${fairpath.daily-job-match.provider-timeout}") Duration providerTimeout,
             @Value("${fairpath.daily-job-match.provider-limit}") int providerLimit,
@@ -95,6 +105,8 @@ public class DailyMatchInventory {
         this.deliveryQueue = deliveryQueue;
         this.catalogTime = LocalTime.parse(catalogTime);
         this.catalogDeadline = LocalTime.parse(catalogDeadline);
+        if (maxRefreshAttempts < 1) throw new IllegalArgumentException("Catalog max attempts must be positive");
+        this.maxRefreshAttempts = maxRefreshAttempts;
         if (!this.catalogDeadline.isAfter(this.catalogTime)) {
             throw new IllegalArgumentException("Daily Job Match catalog deadline must be after the refresh time");
         }
@@ -116,7 +128,7 @@ public class DailyMatchInventory {
         this.geocodingRequestTemplate = UriComponentsBuilder.fromUri(endpoint)
                 .queryParam("name", "{location}").queryParam("countryCode", "US").queryParam("count", 1)
                 .build().toUriString();
-        this.embeddingModel = embeddingModel;
+        this.embedding = embedding;
         var httpClient = HttpClient.newBuilder().connectTimeout(providerTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER).build();
         var requestFactory = new JdkClientHttpRequestFactory(httpClient);
@@ -140,6 +152,10 @@ public class DailyMatchInventory {
 
         Coordinates center = criteria.location().isEmpty() ? null : geocode(criteria.location());
         var resume = ai.resume(s3Key);
+        if (!embedding.model().equals(resume.model())) {
+            log.warn("Daily Job Match résumé embedding uses a different model than configured");
+            return Optional.empty();
+        }
         var catalog = snapshot.get();
         var candidates = jdbc.query("""
                 WITH filter AS (
@@ -172,7 +188,16 @@ public class DailyMatchInventory {
                 rs.getTimestamp(9).toInstant(), null, false),
                 criteria.salaryMinimum(), criteria.radiusMiles(), center == null ? null : center.latitude(),
                 center == null ? null : center.longitude(), catalog.key(), resume.model(),
-                userId, DailyMatchAiClient.vector(resume.embedding()), shortlistLimit);
+                userId, DailyMatchAiClient.vector(resume.embedding(), embedding.dimensions()), shortlistLimit);
+
+        if (candidates.isEmpty() && !Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT (SELECT search_key FROM daily_job_match_search WHERE refreshed_at > 'epoch'
+                        ORDER BY refreshed_at DESC, search_key DESC LIMIT 1) = ?
+                    AND EXISTS (SELECT 1 FROM daily_job_match_inventory WHERE embedding_model = ?)
+                """, Boolean.class, catalog.key(), embedding.model()))) {
+            log.warn("Daily Job Match catalog is unavailable for the configured embedding model");
+            return Optional.empty();
+        }
 
         List<Match> ranked = new ArrayList<>();
         for (Listing candidate : candidates) {
@@ -208,7 +233,7 @@ public class DailyMatchInventory {
             publish(claim, date, previous, false, false);
             return;
         }
-        if (claim.attempts() > 2) {
+        if (claim.attempts() > maxRefreshAttempts) {
             finishEmpty(claim, date, previous);
             return;
         }
@@ -217,12 +242,12 @@ public class DailyMatchInventory {
                 || (periodicFullRefreshEnabled && !now.isBefore(previous.fullStartedAt().plus(fullRefreshInterval)))
                 || Boolean.TRUE.equals(jdbc.queryForObject("""
                         SELECT EXISTS (SELECT 1 FROM daily_job_match_inventory WHERE embedding_model <> ?)
-                        """, Boolean.class, embeddingModel));
+                        """, Boolean.class, embedding.model()));
         Instant cutoff = full ? null : previous.startedAt();
         boolean complete = false;
         try {
             complete = scan(claim, cutoff);
-        } catch (RestClientException | AiServiceException | IllegalStateException | DateTimeException providerFailure) {
+        } catch (RestClientException | AiServiceException | IllegalStateException providerFailure) {
             log.warn("Daily Job Match catalog scan stopped ({})", providerFailure.getClass().getSimpleName());
         }
 
@@ -254,7 +279,7 @@ public class DailyMatchInventory {
 
         jdbc.update("""
                 DELETE FROM daily_job_match_catalog_stage WHERE search_key = ? AND embedding_model <> ?
-                """, key, embeddingModel);
+                """, key, embedding.model());
         boolean staged = hasStagedJobs(key);
         UUID token = UUID.randomUUID();
         Instant until = now.plus(claimLease);
@@ -283,7 +308,7 @@ public class DailyMatchInventory {
     }
 
     private void lockCatalog() {
-        jdbc.execute("SELECT pg_advisory_xact_lock(732019413)");
+        jdbc.queryForList("SELECT pg_advisory_xact_lock(?)", CATALOG_REFRESH_LOCK);
     }
 
     private boolean hasStagedJobs(String key) {
@@ -324,17 +349,22 @@ public class DailyMatchInventory {
                 return false;
             }
             previousPageIds = pageIds;
-            if (cutoff != null) {
-                for (int index = 0; index < listings.size(); index++) {
-                    var postedAt = Instant.parse(listings.get(index).path("created").asText());
+            var jobs = new LinkedHashMap<String, Listing>();
+            for (JsonNode node : listings) {
+                Instant postedAt;
+                try {
+                    postedAt = Instant.parse(node.path("created").asText());
+                } catch (DateTimeParseException invalidDate) {
+                    consecutiveOlder = 0;
+                    continue;
+                }
+                listing(node, postedAt).ifPresent(job -> jobs.putIfAbsent(job.id(), job));
+                if (cutoff != null) {
                     consecutiveOlder = postedAt.isBefore(cutoff) ? consecutiveOlder + 1 : 0;
-                    if (consecutiveOlder == olderListingStopCount) {
-                        listings = listings.subList(0, index + 1);
-                        break;
-                    }
+                    if (consecutiveOlder == olderListingStopCount) break;
                 }
             }
-            if (!stagePage(claim, listings)) throw new IllegalStateException("Catalog refresh lost its claim");
+            if (!stagePage(claim, jobs)) throw new IllegalStateException("Catalog refresh lost its claim");
             if (consecutiveOlder == olderListingStopCount) return true;
             if (page % 25 == 0) log.info("Daily Job Match catalog processed {} of {} pages for {}", page, last, titleKeyword);
         }
@@ -370,9 +400,11 @@ public class DailyMatchInventory {
                     LEFT JOIN daily_job_match_inventory i ON i.job_id = s.job_id AND i.embedding_model = s.embedding_model
                     WHERE s.search_key = ?
                     ON CONFLICT (job_id) DO UPDATE SET
-                        title = EXCLUDED.title, latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, fully_remote = EXCLUDED.fully_remote,
-                        description = EXCLUDED.description, embedding_model = EXCLUDED.embedding_model,
-                        embedding = EXCLUDED.embedding
+                        title = EXCLUDED.title, company = EXCLUDED.company, location = EXCLUDED.location,
+                        listing_url = EXCLUDED.listing_url, description = EXCLUDED.description,
+                        salary_min = EXCLUDED.salary_min, salary_max = EXCLUDED.salary_max, posted_at = EXCLUDED.posted_at,
+                        latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, fully_remote = EXCLUDED.fully_remote,
+                        embedding_model = EXCLUDED.embedding_model, embedding = EXCLUDED.embedding
                     WHERE daily_job_match_inventory.embedding_model <> EXCLUDED.embedding_model OR ?
                     """, claim.key(), complete || previous == null);
             queueBeforeDeadline(date, claim.key());
@@ -390,7 +422,7 @@ public class DailyMatchInventory {
         transactions.executeWithoutResult(tx -> {
             lockCatalog();
             Instant now = clock.instant();
-            if (claim.attempts() < 2) {
+            if (claim.attempts() < maxRefreshAttempts) {
                 jdbc.update("""
                         UPDATE daily_job_match_search SET claim_token = NULL, claim_until = NULL, retry_at = ?
                         WHERE search_key = ? AND claim_token = ? AND NOT refresh_done
@@ -446,26 +478,29 @@ public class DailyMatchInventory {
         return provider.catalogPage(page, providerLimit, titleKeyword);
     }
 
-    private boolean stagePage(RefreshClaim claim, List<JsonNode> page) {
-        var listings = new LinkedHashMap<String, Listing>();
-        page.stream().map(this::listing).flatMap(Optional::stream)
-                .forEach(job -> listings.putIfAbsent(job.id(), job));
+    private boolean stagePage(RefreshClaim claim, Map<String, Listing> listings) {
         if (listings.isEmpty()) return renewClaim(claim);
-        var vectorsByJob = new java.util.HashMap<String, String>();
-        var named = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc);
-        var existing = new java.util.HashSet<>(named.queryForList("""
-                SELECT job_id FROM daily_job_match_inventory WHERE job_id IN (:ids) AND embedding_model = :model
-                UNION
-                SELECT job_id FROM daily_job_match_catalog_stage WHERE search_key = :key AND job_id IN (:ids)
-                """, java.util.Map.of("ids", listings.keySet(), "model", embeddingModel, "key", claim.key()), String.class));
+        var vectorsByJob = new HashMap<String, String>();
+        var named = new NamedParameterJdbcTemplate(jdbc);
+        var existing = new HashSet<String>();
+        named.query("""
+                SELECT job_id, description FROM daily_job_match_inventory WHERE job_id IN (:ids) AND embedding_model = :model
+                UNION ALL
+                SELECT job_id, NULL FROM daily_job_match_catalog_stage WHERE search_key = :key AND job_id IN (:ids)
+                """, Map.of("ids", listings.keySet(), "model", embedding.model(), "key", claim.key()), row -> {
+            String id = row.getString("job_id");
+            String description = row.getString("description");
+            if (description == null || description.equals(listings.get(id).description())) existing.add(id);
+        });
         var fresh = listings.values().stream().filter(job -> !existing.contains(job.id())).toList();
         if (!fresh.isEmpty()) {
             var vectors = ai.jobs(fresh.stream().map(job -> limit(job.description())).toList());
-            if (!embeddingModel.equals(vectors.model())) {
+            if (!embedding.model().equals(vectors.model())) {
                 throw new IllegalStateException("Catalog embedding model does not match configuration");
             }
             for (int index = 0; index < fresh.size(); index++) {
-                vectorsByJob.put(fresh.get(index).id(), DailyMatchAiClient.vector(vectors.embeddings().get(index)));
+                vectorsByJob.put(fresh.get(index).id(),
+                        DailyMatchAiClient.vector(vectors.embeddings().get(index), embedding.dimensions()));
             }
         }
         return Boolean.TRUE.equals(transactions.execute(tx -> {
@@ -475,7 +510,7 @@ public class DailyMatchInventory {
                     job.salaryMin(), job.salaryMax(), Timestamp.from(job.postedAt()),
                     job.coordinates() == null ? null : job.coordinates().latitude(),
                     job.coordinates() == null ? null : job.coordinates().longitude(), job.remote(),
-                    embeddingModel, vectorsByJob.get(job.id())}).toList();
+                    embedding.model(), vectorsByJob.get(job.id())}).toList();
             jdbc.batchUpdate("""
                     INSERT INTO daily_job_match_catalog_stage
                         (search_key, job_id, title, company, location, listing_url, description, salary_min, salary_max,
@@ -505,19 +540,18 @@ public class DailyMatchInventory {
     private Coordinates geocode(String location) {
         var response = geocoder.getForObject(geocodingRequestTemplate, JsonNode.class, location);
         var coordinates = response == null ? null : coordinates(response.path("results").path(0));
-        if (coordinates == null) throw new org.springframework.web.server.ResponseStatusException(
-                org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, "Enter a valid US city or ZIP code");
+        if (coordinates == null) throw new ResponseStatusException(
+                HttpStatus.UNPROCESSABLE_ENTITY, "Enter a valid US city or ZIP code");
         return coordinates;
     }
 
-    private Optional<Listing> listing(JsonNode node) {
+    private Optional<Listing> listing(JsonNode node, Instant postedAt) {
         String id = node.path("id").asText();
         String title = node.path("title").asText();
         String description = node.path("description").asText();
         String url = node.path("redirect_url").asText();
         if (id.isBlank() || id.length() > 200 || !scope.matchesTitle(title) || description.isBlank()
                 || !(url.startsWith("https://") || url.startsWith("http://"))) return Optional.empty();
-        Instant postedAt = Instant.parse(node.path("created").asText());
         return Optional.of(new Listing(id, title, node.path("company").path("display_name").asText(),
                 node.path("location").path("display_name").asText(), url, description,
                 number(node.path("salary_min")), number(node.path("salary_max")), postedAt,
@@ -534,8 +568,8 @@ public class DailyMatchInventory {
     }
 
     private String limit(String text) {
-        return text.length() <= 12000 ? text : text.substring(0, text.offsetByCodePoints(0,
-                Math.min(12000, text.codePointCount(0, text.length()))));
+        return text.length() <= embedding.maxInputChars() ? text : text.substring(0, text.offsetByCodePoints(0,
+                Math.min(embedding.maxInputChars(), text.codePointCount(0, text.length()))));
     }
 
     private Coordinates coordinates(JsonNode node) {

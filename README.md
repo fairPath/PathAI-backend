@@ -250,12 +250,21 @@ and accepted transfers drain. This feature assumes an unversioned résumé bucke
 
 Provision or verify the schema in the [catalog schema setup](#2026-12-09-catalog-triggered-daily-job-match-backend-pr-46) below.
 
-Use the same `OPENAI_EMBEDDING_MODEL` on Spring and the AI service. A model change
-triggers a full catalog refresh when the next catalog is built. By default the catalog
-polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
+Set `OPENAI_EMBEDDING_MODEL` in Spring's environment, for example
+`text-embedding-3-small`. Spring sends that model to the AI service for both
+résumé and job embeddings. The model must return the configured
+`embedding-dimensions`, which must match the catalog's `vector(1536)` columns.
+`embedding-max-input-chars` sets the character limit for embedded text. A model
+change triggers a full scan at the next refresh. Digest preparation retries if
+the résumé embedding uses a different model or the published catalog has no
+compatible vectors. A partial publication can retain older vectors, and ranking
+only compares vectors from the configured model.
+
+By default the catalog polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
 `catalog-deadline` and `catalog-poll-interval`. An in-flight refresh can publish
 after the deadline. Fresh and fallback digests can only be queued before the
 deadline. Deliveries already queued follow their existing expiry and retry rules.
+`catalog-max-attempts` defaults to two refresh attempts before considering the fallback.
 
 After a partial publication, the next refresh scans the full configured listing-age
 window so it can recover eligible jobs from pages the previous scan missed.

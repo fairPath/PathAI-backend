@@ -14,28 +14,32 @@ import org.springframework.web.client.RestClient;
 class DailyMatchAiClient {
     private final RestClient client;
     private final AiRequestExecution execution;
+    private final DailyMatchEmbeddingSettings settings;
 
-    DailyMatchAiClient(@Qualifier("aiServiceRestClient") RestClient client, AiRequestExecution execution) {
+    DailyMatchAiClient(@Qualifier("aiServiceRestClient") RestClient client, AiRequestExecution execution,
+            DailyMatchEmbeddingSettings settings) {
         this.client = client;
         this.execution = execution;
+        this.settings = settings;
     }
 
     ResumeVector resume(String s3Key) {
         var id = UUID.randomUUID();
         var response = execution.call(id, () -> client.post().uri("/daily-job-match/resume")
-                .body(Map.of("correlation_id", id, "s3_key", s3Key))
+                .body(Map.of("correlation_id", id, "s3_key", s3Key, "model", settings.model(),
+                        "dimensions", settings.dimensions(), "max_input_chars", settings.maxInputChars()))
                 .retrieve().body(ResumeVector.class));
         if (response == null || !id.equals(response.correlationId()) || response.model() == null) {
             throw new IllegalStateException("Invalid daily match résumé response");
         }
-        vector(response.embedding());
         return response;
     }
 
     JobVectors jobs(List<String> descriptions) {
         var id = UUID.randomUUID();
         var response = execution.call(id, () -> client.post().uri("/daily-job-match/embeddings")
-                .body(Map.of("correlation_id", id, "descriptions", descriptions))
+                .body(Map.of("correlation_id", id, "descriptions", descriptions, "model", settings.model(),
+                        "dimensions", settings.dimensions(), "max_input_chars", settings.maxInputChars()))
                 .retrieve().body(JobVectors.class));
         if (response == null || !id.equals(response.correlationId()) || response.model() == null
                 || response.embeddings() == null || response.embeddings().size() != descriptions.size()) {
@@ -44,8 +48,8 @@ class DailyMatchAiClient {
         return response;
     }
 
-    static String vector(List<Double> values) {
-        if (values == null || values.size() != 1536 || values.stream().anyMatch(v -> v == null || !Double.isFinite(v))
+    static String vector(List<Double> values, int dimensions) {
+        if (values == null || values.size() != dimensions || values.stream().anyMatch(v -> v == null || !Double.isFinite(v))
                 || values.stream().allMatch(v -> v == 0)) {
             throw new IllegalStateException("Invalid daily match embedding");
         }

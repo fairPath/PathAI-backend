@@ -131,6 +131,73 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
     }
 
     @Test
+    void skipsMalformedDatesAndUpdatesMetadataOnACompleteRefresh() {
+        at("2026-12-11T12:00:00Z");
+        mockEmbeddings();
+        var original = listing("existing", "2026-12-11T11:00:00Z");
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(original), 1, 1));
+        inventory.refreshCatalog();
+
+        at("2026-12-12T12:00:00Z");
+        var updated = listing("existing", "2026-12-12T11:00:00Z")
+                .put("title", "Senior Software Engineer").put("description", "Improve APIs")
+                .put("redirect_url", "https://example.invalid/updated").put("salary_min", 100000)
+                .put("salary_max", 120000);
+        updated.putObject("company").put("display_name", "Updated Company");
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(listing("bad-date", "invalid"), updated), 2, 3));
+        when(provider.catalogPage(eq(2), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(listing("later-page", "2026-12-12T10:00:00Z")), 2, 3));
+        inventory.refreshCatalog();
+
+        assertThat(catalogJobs()).containsExactlyInAnyOrder("existing", "later-page");
+        assertThat(jdbc.queryForMap("""
+                SELECT title, description, company, listing_url, salary_min, salary_max,
+                    posted_at = '2026-12-12T11:00:00Z'::timestamptz AS updated_date
+                FROM daily_job_match_inventory WHERE job_id = 'existing'
+                """)).containsEntry("title", "Senior Software Engineer").containsEntry("description", "Improve APIs")
+                .containsEntry("company", "Updated Company").containsEntry("listing_url", "https://example.invalid/updated")
+                .containsEntry("salary_min", 100000.0).containsEntry("salary_max", 120000.0)
+                .containsEntry("updated_date", true);
+        verify(ai).jobs(List.of("Improve APIs"));
+    }
+
+    @Test
+    void doesNotSendADigestUntilTheResumeAndPublishedJobsUseTheConfiguredModel() throws Exception {
+        at("2026-12-12T12:00:00Z");
+        subscribe();
+        mockEmbeddings();
+        var job = listing("job", "2026-12-12T11:00:00Z").put("salary_min", 100000);
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(job), 1, 1));
+        inventory.refreshCatalog();
+        jdbc.update("UPDATE daily_job_match_delivery SET status = 'CANCELED' WHERE kind = 'IMMEDIATE'");
+        jdbc.update("UPDATE daily_job_match_inventory SET embedding_model = 'previous'");
+        var vector = new java.util.ArrayList<>(Collections.nCopies(1536, 0.0));
+        vector.set(0, 1.0);
+        when(ai.resume("resume.pdf"))
+                .thenReturn(new DailyMatchAiClient.ResumeVector(UUID.randomUUID(), "previous", vector))
+                .thenReturn(new DailyMatchAiClient.ResumeVector(UUID.randomUUID(), "test", vector));
+        when(compatibility.compare(any(), eq("job"), eq("resume.pdf"), anyString()))
+                .thenReturn(new JobComparisonClient.Result(91, List.of(), List.of(), "", List.of(), 90, 92, "Test."));
+        when(mail.createMimeMessage()).thenReturn(new jakarta.mail.internet.MimeMessage((jakarta.mail.Session) null));
+
+        service.deliverPending();
+        assertThat(scheduledStatus()).isEqualTo("PENDING");
+        at("2026-12-12T12:15:00Z");
+        service.deliverPending();
+        assertThat(scheduledStatus()).isEqualTo("PENDING");
+        verifyNoInteractions(mail, compatibility);
+
+        jdbc.update("UPDATE daily_job_match_inventory SET embedding_model = 'test'");
+        at("2026-12-12T12:30:00Z");
+        service.deliverPending();
+        assertThat(scheduledStatus()).isEqualTo("SENT");
+        verify(mail).send(any(jakarta.mail.internet.MimeMessage.class));
+    }
+
+    @Test
     void geocodingKeepsLocationInTheQueryAndDoesNotFollowRedirects() {
         String location = "St. John's + Harbor";
         aiService.stubFor(get(urlPathEqualTo("/geocode"))
@@ -438,6 +505,10 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
     private List<String> queuedCatalogs() {
         return jdbc.queryForList("SELECT catalog_key FROM daily_job_match_delivery WHERE kind = 'SCHEDULED'",
                 String.class);
+    }
+
+    private String scheduledStatus() {
+        return jdbc.queryForObject("SELECT status FROM daily_job_match_delivery WHERE kind = 'SCHEDULED'", String.class);
     }
 
     private List<String> catalogJobs() {

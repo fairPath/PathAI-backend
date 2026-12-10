@@ -13,17 +13,22 @@ import com.job_search.fair_path.entity.Resume;
 import com.job_search.fair_path.repository.ResumeRepository;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class DailyJobMatchService {
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(DailyJobMatchService.class);
+    private static final Logger log = LoggerFactory.getLogger(DailyJobMatchService.class);
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final EmailService email;
@@ -73,21 +78,22 @@ public class DailyJobMatchService {
                 rs.getObject(3, Integer.class)), userId).stream().findFirst();
     }
 
-    @Transactional
     public DailyMatchCriteria saveCriteria(UUID userId, DailyMatchCriteria input) {
         var criteria = input.validated();
         try {
             inventory.validateLocation(criteria.location());
-        } catch (org.springframework.web.client.RestClientException failure) {
+        } catch (RestClientException failure) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not validate the location");
         }
-        preference(userId, true);
-        jdbc.update("""
-                INSERT INTO daily_job_match_criteria (user_id, salary, location, radius_miles)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id) DO UPDATE SET salary = EXCLUDED.salary,
-                    location = EXCLUDED.location, radius_miles = EXCLUDED.radius_miles
-                """, userId, criteria.salary(), criteria.location(), criteria.radiusMiles());
+        transactions.executeWithoutResult(tx -> {
+            preference(userId, true);
+            jdbc.update("""
+                    INSERT INTO daily_job_match_criteria (user_id, salary, location, radius_miles)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (user_id) DO UPDATE SET salary = EXCLUDED.salary,
+                        location = EXCLUDED.location, radius_miles = EXCLUDED.radius_miles
+                    """, userId, criteria.salary(), criteria.location(), criteria.radiusMiles());
+        });
         return criteria;
     }
 
@@ -134,11 +140,6 @@ public class DailyJobMatchService {
         return jdbc.query(sql + (lock ? " FOR UPDATE" : ""), (rs, row) -> rs.getBoolean(1), userId)
                 .stream().findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED));
-    }
-
-    public void poll() {
-        expirePendingDeliveries();
-        deliverPending();
     }
 
     public void expirePendingDeliveries() {
@@ -219,8 +220,8 @@ public class DailyJobMatchService {
             return prepare(key, attempt);
         } catch (RuntimeException failure) {
             if (AiServiceErrors.isRetryablePreparationFailure(failure)
-                    || failure instanceof org.springframework.web.client.ResourceAccessException
-                    || failure instanceof org.springframework.web.client.RestClientResponseException http
+                    || failure instanceof ResourceAccessException
+                    || failure instanceof RestClientResponseException http
                         && (http.getStatusCode().is5xxServerError() || http.getStatusCode().value() == 429)) {
                 requeuePreparation(key, attempt);
             }
