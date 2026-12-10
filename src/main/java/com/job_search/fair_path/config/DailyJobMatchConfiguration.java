@@ -36,7 +36,7 @@ public class DailyJobMatchConfiguration {
         }
     }
 
-    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}",
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.catalog-poll-interval}",
             scheduler = "dailyJobMatchCatalogScheduler")
     public void refreshCatalog() {
         inventory.refreshWhenDue();

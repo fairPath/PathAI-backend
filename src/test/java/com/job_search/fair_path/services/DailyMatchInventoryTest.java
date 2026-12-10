@@ -223,7 +223,7 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
                 List.of(listing("old", "2026-12-01T11:00:00Z")), 1, 1));
         inventory.refreshWhenDue();
 
-        at("2026-12-03T11:59:59Z");
+        at("2026-12-03T11:55:00Z");
         subscribe();
         when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER))).thenReturn(new JobService.CatalogPage(List.of(), 0, 0));
         inventory.refreshWhenDue();
@@ -239,6 +239,64 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
         inventory.refreshWhenDue();
         verify(provider, times(3)).catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER));
         assertThat(catalogJobs()).containsExactly("old");
+    }
+
+    @Test
+    void refreshDoesNotStartAtTheCatalogDeadline() {
+        at("2026-12-12T16:00:00Z");
+        subscribe();
+
+        inventory.refreshWhenDue();
+
+        verifyNoInteractions(provider);
+        assertThat(queuedCatalogs()).isEmpty();
+    }
+
+    @Test
+    void inFlightRefreshCanPublishAfterTheDeadlineWithoutQueuingADigest() {
+        at("2026-12-12T15:59:00Z");
+        mockEmbeddings();
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER))).thenAnswer(call -> {
+            at("2026-12-12T16:00:01Z");
+            return new JobService.CatalogPage(List.of(listing("late", "2026-12-12T15:00:00Z")), 1, 1);
+        });
+
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactly("late");
+        assertThat(jdbc.queryForObject("""
+                SELECT refresh_done AND refreshed_at > 'epoch' FROM daily_job_match_search WHERE search_key = ?
+                """, Boolean.class, scope.keyPrefix() + "2026-12-12")).isTrue();
+        assertThat(queuedCatalogs()).isEmpty();
+    }
+
+    @Test
+    void fallbackRetryThatFinishesAfterTheDeadlineDoesNotQueueADigest() {
+        at("2026-12-11T12:00:00Z");
+        mockEmbeddings();
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER))).thenReturn(new JobService.CatalogPage(
+                List.of(listing("previous", "2026-12-11T11:00:00Z")), 1, 1));
+        inventory.refreshWhenDue();
+
+        at("2026-12-12T15:40:00Z");
+        subscribe();
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(), 0, 0));
+        inventory.refreshWhenDue();
+
+        at("2026-12-12T15:56:00Z");
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER))).thenAnswer(call -> {
+            at("2026-12-12T16:00:01Z");
+            return new JobService.CatalogPage(List.of(), 0, 0);
+        });
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactly("previous");
+        assertThat(jdbc.queryForObject("""
+                SELECT refresh_done FROM daily_job_match_search WHERE search_key = ?
+                """, Boolean.class, scope.keyPrefix() + "2026-12-12")).isTrue();
+        assertThat(queuedCatalogs()).isEmpty();
     }
 
     @Test
@@ -365,6 +423,7 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
 
     @Test
     void ranksFreshListingsAndDoesNotEmailAnAlreadySentJobFromFallback() throws Exception {
+        at("2026-12-02T13:00:00Z");
         var user = new User("Test", "User", "inventory-test", "inventory@example.invalid", "unused");
         user.setEnabled(true);
         user = users.saveAndFlush(user);

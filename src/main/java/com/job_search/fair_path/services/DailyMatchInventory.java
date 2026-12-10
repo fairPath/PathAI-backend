@@ -49,6 +49,7 @@ public class DailyMatchInventory {
     private final Duration freshness;
     private final DailyMatchDeliveryQueue deliveryQueue;
     private final LocalTime catalogTime;
+    private final LocalTime catalogDeadline;
     private final Duration claimLease;
     private final Duration refreshRetryDelay;
     private final boolean periodicFullRefreshEnabled;
@@ -67,6 +68,7 @@ public class DailyMatchInventory {
             DailyMatchAiClient ai, JobComparisonClient compatibility, AiRequestExecution execution, Clock clock,
             RestTemplateBuilder builder, DailyMatchDeliveryQueue deliveryQueue,
             @Value("${fairpath.daily-job-match.catalog-time}") String catalogTime,
+            @Value("${fairpath.daily-job-match.catalog-deadline}") String catalogDeadline,
             @Value("${fairpath.daily-job-match.catalog-claim-lease}") Duration claimLease,
             @Value("${fairpath.daily-job-match.retry-delay}") Duration refreshRetryDelay,
             @Value("${fairpath.daily-job-match.inventory-max-age}") Duration freshness,
@@ -92,6 +94,10 @@ public class DailyMatchInventory {
         this.freshness = freshness;
         this.deliveryQueue = deliveryQueue;
         this.catalogTime = LocalTime.parse(catalogTime);
+        this.catalogDeadline = LocalTime.parse(catalogDeadline);
+        if (!this.catalogDeadline.isAfter(this.catalogTime)) {
+            throw new IllegalArgumentException("Daily Job Match catalog deadline must be after the refresh time");
+        }
         this.claimLease = claimLease;
         this.refreshRetryDelay = refreshRetryDelay;
         this.periodicFullRefreshEnabled = periodicFullRefreshEnabled;
@@ -185,14 +191,16 @@ public class DailyMatchInventory {
     }
 
     public void refreshWhenDue() {
-        if (!clock.instant().atZone(zone).toLocalTime().isBefore(catalogTime)) refreshCatalog();
+        LocalTime time = clock.instant().atZone(zone).toLocalTime();
+        if (!time.isBefore(catalogTime) && time.isBefore(catalogDeadline)) refreshCatalog();
     }
 
     public void refreshCatalog() {
         Instant now = clock.instant();
         LocalDate date = now.atZone(zone).toLocalDate();
         String key = scope.keyPrefix() + date;
-        var claim = transactions.execute(tx -> claimRefresh(key, date, now));
+        if (!beforeCatalogDeadline(now) || skipRefresh(key, date, now)) return;
+        var claim = transactions.execute(tx -> claimRefresh(key, date));
         if (claim == null) return;
 
         var previous = activeSnapshot().filter(snapshot -> snapshot.key().startsWith(scope.keyPrefix())).orElse(null);
@@ -225,14 +233,24 @@ public class DailyMatchInventory {
         }
     }
 
-    private RefreshClaim claimRefresh(String key, LocalDate date, Instant now) {
-        lockCatalog();
-        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+    private boolean beforeCatalogDeadline(Instant now) {
+        return now.atZone(zone).toLocalTime().isBefore(catalogDeadline);
+    }
+
+    private boolean skipRefresh(String key, LocalDate date, Instant now) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM daily_job_match_search
                                WHERE claim_until > ? OR (search_key = ? AND (refresh_done OR refreshed_at > 'epoch')))
                     OR EXISTS (SELECT 1 FROM daily_job_match_delivery
                                WHERE delivery_date = ? AND kind = 'SCHEDULED' AND status = 'SENT')
-                """, Boolean.class, Timestamp.from(now), key, date))) return null;
+                """, Boolean.class, Timestamp.from(now), key, date));
+    }
+
+    private RefreshClaim claimRefresh(String key, LocalDate date) {
+        lockCatalog();
+        Instant now = clock.instant();
+        if (!date.equals(now.atZone(zone).toLocalDate()) || !beforeCatalogDeadline(now)
+                || skipRefresh(key, date, now)) return null;
 
         jdbc.update("""
                 DELETE FROM daily_job_match_catalog_stage WHERE search_key = ? AND embedding_model <> ?
@@ -355,7 +373,7 @@ public class DailyMatchInventory {
                         embedding = EXCLUDED.embedding
                     WHERE daily_job_match_inventory.embedding_model <> EXCLUDED.embedding_model OR ?
                     """, claim.key(), complete || previous == null);
-            deliveryQueue.enqueue(date, claim.key(), now);
+            queueBeforeDeadline(date, claim.key());
             jdbc.update("DELETE FROM daily_job_match_catalog_stage WHERE search_key = ?", claim.key());
             jdbc.update("""
                     DELETE FROM daily_job_match_search
@@ -377,9 +395,16 @@ public class DailyMatchInventory {
                         """, Timestamp.from(now.plus(refreshRetryDelay)), claim.key(), claim.token());
             } else if (finishClaim(claim, date, now, Timestamp.from(Instant.EPOCH), null)
                     && previous != null && previous.refreshedAt().isAfter(now.minus(freshness))) {
-                deliveryQueue.enqueue(date, previous.key(), now);
+                queueBeforeDeadline(date, previous.key());
             }
         });
+    }
+
+    private void queueBeforeDeadline(LocalDate date, String catalogKey) {
+        Instant now = clock.instant();
+        if (date.equals(now.atZone(zone).toLocalDate()) && beforeCatalogDeadline(now)) {
+            deliveryQueue.enqueue(date, catalogKey, now);
+        }
     }
 
     private boolean finishClaim(RefreshClaim claim, LocalDate date, Instant now,

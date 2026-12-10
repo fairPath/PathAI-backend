@@ -251,8 +251,11 @@ and accepted transfers drain. This feature assumes an unversioned résumé bucke
 Provision or verify the schema in the [catalog schema setup](#2026-12-09-catalog-triggered-daily-job-match-backend-pr-46) below.
 
 Use the same `OPENAI_EMBEDDING_MODEL` on Spring and the AI service. A model change
-triggers a full catalog refresh when the next catalog is built. The catalog refresh
-is due at 7 a.m. Eastern by default. Publication queues the digest without a separate send time.
+triggers a full catalog refresh when the next catalog is built. By default the catalog
+polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
+`catalog-deadline` and `catalog-poll-interval`. An in-flight refresh can publish
+after the deadline. Fresh and fallback digests can only be queued before the
+deadline. Deliveries already queued follow their existing expiry and retry rules.
 
 The catalog uses Adzuna title-only searches for software-engineering roles.
 Set the comma-separated `fairpath.daily-job-match.catalog-title-keywords` list in
