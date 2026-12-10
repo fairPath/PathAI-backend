@@ -8,6 +8,7 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import com.job_search.fair_path.exceptions.AiServiceException;
 import org.springframework.http.HttpStatus;
@@ -28,7 +29,21 @@ class AiServiceErrorsTest {
         var error = AiServiceErrors.decode(response, new ObjectMapper(), 8192);
         assertThat(error.hasEnvelope()).isFalse();
         assertThat(AiServiceErrors.isUnreachable(error)).isTrue();
+        assertThat(AiServiceErrors.isRetryablePreparationFailure(error)).isTrue();
         assertThat(AiServiceErrors.comparisonFailure(error, ID).retryable()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "INVALID_AI_RESPONSE, false, true",
+            "INTERNAL_ERROR, false, true",
+            "INVALID_AI_REQUEST, true, false"
+    })
+    void dailyMatchPreparationUsesBackendPolicyWhenAiFlagDisagrees(
+            String errorCode, boolean upstreamRetryable, boolean shouldRetry) {
+        var error = new AiServiceException(502, ID.toString(), errorCode, upstreamRetryable);
+
+        assertThat(AiServiceErrors.isRetryablePreparationFailure(error)).isEqualTo(shouldRetry);
     }
 
     @Test

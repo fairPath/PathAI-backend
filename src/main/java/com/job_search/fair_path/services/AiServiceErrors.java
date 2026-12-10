@@ -75,7 +75,8 @@ public final class AiServiceErrors {
     static boolean isRetryablePreparationFailure(Throwable error) {
         var ai = aiException(error);
         if (ai != null) {
-            return ai.hasEnvelope() ? ai.retryable() : ai.httpStatus() == 429 || ai.httpStatus() >= 500;
+            return ai.hasEnvelope() ? isRetryableAnalysisCode(ai.errorCode())
+                    : ai.httpStatus() == 429 || ai.httpStatus() >= 500;
         }
         if (error instanceof ComparisonFailure comparison) return comparison.retryable();
         return isTimeout(error) || isUnreachable(error);
