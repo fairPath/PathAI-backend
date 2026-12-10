@@ -257,6 +257,9 @@ polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
 after the deadline. Fresh and fallback digests can only be queued before the
 deadline. Deliveries already queued follow their existing expiry and retry rules.
 
+After a partial publication, the next refresh scans the full configured listing-age
+window so it can recover eligible jobs from pages the previous scan missed.
+
 The catalog covers the New York area only, by design. Its default scope is New
 York City within 100 miles. Use `fairpath.daily-job-match.catalog-location` and
 `fairpath.daily-job-match.catalog-radius-miles` in `application.properties` to

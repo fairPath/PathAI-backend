@@ -172,6 +172,39 @@ class DailyMatchInventoryTest extends IntegrationTestBase {
     }
 
     @Test
+    void nextRefreshChecksAllEligiblePagesAfterAPartialPublication() {
+        at("2026-12-11T15:45:00Z");
+        mockEmbeddings();
+        var first = listing("first", "2026-12-11T15:30:00Z");
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(first), 2, 2));
+        when(provider.catalogPage(eq(2), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenThrow(new ResourceAccessException("synthetic outage"));
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactly("first");
+        assertThat(jdbc.queryForObject("""
+                SELECT refreshed_at > 'epoch' AND refresh_started_at IS NULL
+                FROM daily_job_match_search WHERE search_key = ?
+                """, Boolean.class, scope.keyPrefix() + "2026-12-11")).isTrue();
+
+        at("2026-12-12T12:00:00Z");
+        when(provider.catalogPage(eq(1), anyInt(), eq(SOFTWARE_ENGINEER)))
+                .thenReturn(new JobService.CatalogPage(List.of(first,
+                        listing("second", "2026-12-11T15:15:00Z"),
+                        listing("third", "2026-12-11T15:00:00Z")), 2, 4));
+        doReturn(new JobService.CatalogPage(List.of(listing("missed", "2026-12-11T14:30:00Z")), 2, 4))
+                .when(provider).catalogPage(eq(2), anyInt(), eq(SOFTWARE_ENGINEER));
+        inventory.refreshWhenDue();
+
+        assertThat(catalogJobs()).containsExactlyInAnyOrder("first", "second", "third", "missed");
+        assertThat(jdbc.queryForObject("""
+                SELECT refresh_started_at IS NOT NULL
+                FROM daily_job_match_search WHERE search_key = ?
+                """, Boolean.class, scope.keyPrefix() + "2026-12-12")).isTrue();
+    }
+
+    @Test
     void zeroUsablePagesRetriesOnceThenQueuesAgainstFreshPreviousCatalog() {
         at("2026-12-01T12:00:00Z");
         mockEmbeddings();

@@ -345,7 +345,9 @@ public class DailyMatchInventory {
         boolean published = Boolean.TRUE.equals(transactions.execute(tx -> {
             lockCatalog();
             Instant now = clock.instant();
-            if (!finishClaim(claim, date, now, Timestamp.from(now),
+            // A partial publication has no safe incremental cutoff for the next refresh.
+            Instant nextCutoff = complete ? claim.startedAt() : null;
+            if (!finishClaim(claim, date, now, Timestamp.from(now), nextCutoff,
                     (full && complete) || previous == null || previous.fullStartedAt() == null
                             ? claim.startedAt() : previous.fullStartedAt())) return false;
             if (previous == null || complete) {
@@ -393,7 +395,7 @@ public class DailyMatchInventory {
                         UPDATE daily_job_match_search SET claim_token = NULL, claim_until = NULL, retry_at = ?
                         WHERE search_key = ? AND claim_token = ? AND NOT refresh_done
                         """, Timestamp.from(now.plus(refreshRetryDelay)), claim.key(), claim.token());
-            } else if (finishClaim(claim, date, now, Timestamp.from(Instant.EPOCH), null)
+            } else if (finishClaim(claim, date, now, Timestamp.from(Instant.EPOCH), claim.startedAt(), null)
                     && previous != null && previous.refreshedAt().isAfter(now.minus(freshness))) {
                 queueBeforeDeadline(date, previous.key());
             }
@@ -408,13 +410,14 @@ public class DailyMatchInventory {
     }
 
     private boolean finishClaim(RefreshClaim claim, LocalDate date, Instant now,
-            Timestamp refreshedAt, Instant fullStartedAt) {
+            Timestamp refreshedAt, Instant nextCutoff, Instant fullStartedAt) {
         return date.equals(now.atZone(zone).toLocalDate()) && jdbc.update("""
                 UPDATE daily_job_match_search
-                SET refreshed_at = ?, full_refresh_started_at = ?, refresh_done = true,
+                SET refreshed_at = ?, refresh_started_at = ?, full_refresh_started_at = ?, refresh_done = true,
                     claim_token = NULL, claim_until = NULL, retry_at = NULL
                 WHERE search_key = ? AND claim_token = ? AND NOT refresh_done AND claim_until > ?
-                """, refreshedAt, fullStartedAt == null ? null : Timestamp.from(fullStartedAt),
+                """, refreshedAt, nextCutoff == null ? null : Timestamp.from(nextCutoff),
+                fullStartedAt == null ? null : Timestamp.from(fullStartedAt),
                 claim.key(), claim.token(), Timestamp.from(now)) == 1;
     }
 
