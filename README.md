@@ -185,7 +185,7 @@ docker.host=unix:///Users/<you>/.orbstack/run/docker.sock
 
 `spring.jpa.hibernate.ddl-auto=update` creates new tables and nullable columns, but it cannot create partial indexes, widen enum CHECK constraints, or rename or drop anything. Those are run **by hand** in the Supabase SQL editor by a developer (never by an agent or a tool: `fairpath-rules` rule 7). The database is shared by dev and prod, so announce the change to the other developer first and log it here.
 
-Integration tests apply the same statements to their throwaway Postgres (`src/test/resources/sql/reset.sql`), so the tests prove the exact SQL below.
+Integration tests provision equivalent schemas in disposable PostgreSQL. Test fixtures live under `src/test/resources/sql/`.
 
 ### 2026-11: one Analysis in flight per user (ticket #60)
 
@@ -248,16 +248,66 @@ and accepted transfers drain. This feature assumes an unversioned résumé bucke
 
 ### 2026-11-28: Daily Job Match
 
-Provision these objects manually in Supabase before deploying the preference endpoints.
-The integration tests apply the same DDL only to disposable PostgreSQL. The foreign key
-deletes delivery history when its user is deleted.
+Provision or verify the schema in the [catalog schema setup](#2026-12-09-catalog-triggered-daily-job-match-backend-pr-46) below.
+
+Set `OPENAI_EMBEDDING_MODEL` in Spring's environment, for example
+`text-embedding-3-small`. Spring sends that model to the AI service for both
+résumé and job embeddings. The model must return the configured
+`embedding-dimensions`, which must match the catalog's `vector(1536)` columns.
+`embedding-max-input-chars` sets the character limit for embedded text. A model
+change triggers a full scan at the next refresh. Digest preparation retries if
+the résumé embedding uses a different model or the published catalog has no
+compatible vectors. A partial publication can retain older vectors, and ranking
+only compares vectors from the configured model.
+
+By default the catalog polls every minute from 7 a.m. until 11 a.m. Eastern using `catalog-time`,
+`catalog-deadline` and `catalog-poll-interval`. An in-flight refresh can publish
+after the deadline. Fresh and fallback digests can only be queued before the
+deadline. Deliveries already queued follow their existing expiry and retry rules.
+`catalog-max-attempts` defaults to two refresh attempts before considering the fallback.
+
+After a partial publication, the next refresh scans the full configured listing-age
+window so it can recover eligible jobs from pages the previous scan missed.
+
+The catalog covers the New York area only, by design. Its default scope is New
+York City within 100 miles. Use `fairpath.daily-job-match.catalog-location` and
+`fairpath.daily-job-match.catalog-radius-miles` in `application.properties` to
+change that coverage. A valid U.S. location preference can return zero matches
+if its radius falls outside the catalog.
+
+The catalog uses Adzuna title-only searches for software-engineering roles.
+Set the comma-separated `fairpath.daily-job-match.catalog-title-keywords` list in
+`application.properties`. Each phrase is searched with the configured location,
+radius, and listing age. Catalog jobs must have one of the phrases in their title.
+Changing the list starts a new catalog scope.
+
+Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
+to shared Supabase. Enable it on the deployment responsible for sending mail and set
+`env` to the public frontend origin so email links open the deployed Settings page.
+Move the poller onto `maintenanceScheduler` when [planning #59](https://github.com/fairPath/fairPath-planning/issues/59)
+introduces the shared scheduler.
+
+#### 2026-12-09: Catalog-triggered Daily Job Match (backend PR #46)
+
+The catalog and delivery queue use `JdbcTemplate`, so Hibernate does not create
+their tables. For a fresh database with the core `public.users` table and no
+Daily Job Match tables, run this setup in the Supabase SQL Editor.
+
+The existing delivery table in shared Supabase needs the `smtp_attempts` column
+before deployment. Preparation and SMTP each get the configured retry limit.
+[SQL for the existing table](https://github.com/fairPath/PathAI-backend/pull/46)
 
 ```sql
+BEGIN;
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
+
 ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS daily_job_match_enabled boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS daily_job_match_enabled_at timestamptz;
 
-CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
+CREATE TABLE public.daily_job_match_delivery (
     user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     delivery_date date NOT NULL,
     kind text NOT NULL CHECK (kind IN ('IMMEDIATE', 'SCHEDULED')),
@@ -266,18 +316,83 @@ CREATE TABLE IF NOT EXISTS public.daily_job_match_delivery (
     status text NOT NULL DEFAULT 'PENDING'
         CHECK (status IN ('PENDING', 'SENT', 'FAILED', 'CANCELED')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    smtp_attempts integer NOT NULL DEFAULT 0 CHECK (smtp_attempts >= 0),
+    message_payload jsonb,
+    catalog_key text,
+    handoff_started boolean NOT NULL DEFAULT false,
+    retry_blocked boolean NOT NULL DEFAULT false,
     PRIMARY KEY (user_id, delivery_date, kind)
 );
 
-CREATE INDEX IF NOT EXISTS daily_job_match_delivery_pending_idx
+CREATE INDEX daily_job_match_delivery_pending_idx
     ON public.daily_job_match_delivery (available_at)
     WHERE status = 'PENDING';
 
-ALTER TABLE public.daily_job_match_delivery ENABLE ROW LEVEL SECURITY;
-```
+CREATE TABLE public.daily_job_match_criteria (
+    user_id uuid PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
+    salary text NOT NULL DEFAULT '',
+    location text NOT NULL DEFAULT '',
+    radius_miles integer,
+    CONSTRAINT daily_job_match_criteria_salary_values_check CHECK (
+        salary IN ('', '$40k+', '$60k+', '$80k+', '$100k+', '$120k+', '$140k+', '$160k+', '$180k+')
+    ),
+    CONSTRAINT daily_job_match_criteria_radius_check CHECK (
+        (location = '' AND radius_miles IS NULL)
+        OR (location <> '' AND radius_miles IS NOT NULL AND radius_miles IN (5, 10, 25, 50, 100))
+    ),
+    CONSTRAINT daily_job_match_criteria_present_check
+        CHECK (salary <> '' OR btrim(location) <> '')
+);
 
-Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
-to shared Supabase. Enable it on the deployment responsible for sending mail and set
-`env` to the public frontend origin so email links open the deployed Settings page.
-Move the poller onto `maintenanceScheduler` when [planning #59](https://github.com/fairPath/fairPath-planning/issues/59)
-introduces the shared scheduler.
+CREATE TABLE public.daily_job_match_inventory (
+    job_id text PRIMARY KEY,
+    title text NOT NULL,
+    company text NOT NULL,
+    location text NOT NULL,
+    listing_url text NOT NULL,
+    description text NOT NULL,
+    salary_min double precision,
+    salary_max double precision,
+    posted_at timestamptz NOT NULL,
+    latitude double precision,
+    longitude double precision,
+    fully_remote boolean NOT NULL DEFAULT false,
+    embedding_model text NOT NULL,
+    embedding extensions.vector(1536) NOT NULL
+);
+
+CREATE TABLE public.daily_job_match_search (
+    search_key text PRIMARY KEY,
+    refreshed_at timestamptz NOT NULL,
+    refresh_started_at timestamptz,
+    full_refresh_started_at timestamptz,
+    refresh_attempts integer NOT NULL DEFAULT 0,
+    refresh_done boolean NOT NULL DEFAULT false,
+    retry_at timestamptz,
+    claim_token uuid,
+    claim_until timestamptz
+);
+
+CREATE TABLE public.daily_job_match_catalog_stage (
+    LIKE public.daily_job_match_inventory INCLUDING DEFAULTS,
+    search_key text NOT NULL REFERENCES public.daily_job_match_search(search_key) ON DELETE CASCADE,
+    PRIMARY KEY (search_key, job_id)
+);
+
+ALTER TABLE public.daily_job_match_catalog_stage ALTER COLUMN embedding DROP NOT NULL;
+
+CREATE TABLE public.daily_job_match_emailed_job (
+    user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    job_id text NOT NULL,
+    PRIMARY KEY (user_id, job_id)
+);
+
+ALTER TABLE public.daily_job_match_delivery ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_criteria ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_inventory ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_search ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_catalog_stage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_job_match_emailed_job ENABLE ROW LEVEL SECURITY;
+
+COMMIT;
+```
