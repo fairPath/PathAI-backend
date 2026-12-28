@@ -33,6 +33,6 @@ public class ComparisonSweepTarget implements SweepTarget {
 
     @Override
     public int sweep(Instant now) {
-        return queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, now, now.minus(pendingStaleAfter())).size();
+        return queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, now.minus(pendingStaleAfter())).size();
     }
 }
