@@ -11,8 +11,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.Connection;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -20,6 +22,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -31,9 +35,11 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import com.job_search.fair_path.support.AnalysisTestSupport;
+import com.zaxxer.hikari.HikariDataSource;
 
 /**
- * A full pool queue fails the committed row at once with AI_BUSY, for both features. The real pools are
+ * A full pool queue fails the committed row with AI_BUSY, for both features. The write runs on the
+ * maintenance scheduler, so the tests wait for it. The real pools are
  * saturated with latches (8 threads, 16 queued by default): nothing waits, and no AI call is made.
  */
 class BoundedQueuesTest extends AnalysisTestSupport {
@@ -43,6 +49,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
     @Autowired @Qualifier("maintenanceScheduler") ThreadPoolTaskScheduler maintenanceScheduler;
     @Autowired StaleWorkSweeper sweeper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired DataSource dataSource;
 
     private final CountDownLatch release = new CountDownLatch(1);
     private final AtomicInteger queuedRan = new AtomicInteger();
@@ -90,6 +97,11 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         await().atMost(Duration.ofSeconds(5)).until(() -> queuedRan.get() == expected);
     }
 
+    private void awaitAnalysisFailed() {
+        await().atMost(Duration.ofSeconds(5)).until(() -> "FAILED".equals(jdbc.queryForObject(
+                "SELECT status FROM analysis WHERE user_id = ?", String.class, user.getId())));
+    }
+
     private void saveJob() throws Exception {
         mockMvc.perform(post("/saved-jobs/prepare").header("Authorization", bearerToken)
                 .contentType(MediaType.APPLICATION_JSON)
@@ -110,6 +122,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         mockMvc.perform(post("/resumes/analyze").header("Authorization", bearerToken))
                 .andExpect(status().isAccepted());
 
+        awaitAnalysisFailed();
         mockMvc.perform(get("/resumes/analysis").header("Authorization", bearerToken))
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.error_code").value("AI_BUSY"))
@@ -117,6 +130,35 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         assertThat(AiErrorCodes.isRetryable("AI_BUSY")).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM usage_record", Integer.class)).isZero();
         aiService.verify(0, anyRequestedFor(anyUrl()));
+
+        awaitQueuedWorkRan(queued);
+    }
+
+    /** The busy write must not need a second connection while the request still holds the only free one. */
+    @Test
+    void aFullQueueStillMarksTheRowBusyWhenOnlyOneDatabaseConnectionIsFree() throws Exception {
+        int queued = saturate(analysisExecutor, analysisExecutor::execute);
+        var hikari = dataSource.unwrap(HikariDataSource.class);
+        long originalTimeout = hikari.getConnectionTimeout();
+        List<Connection> held = new ArrayList<>();
+        try {
+            for (int i = 1; i < hikari.getMaximumPoolSize(); i++) {
+                held.add(hikari.getConnection());
+            }
+            hikari.setConnectionTimeout(1000);
+
+            mockMvc.perform(post("/resumes/analyze").header("Authorization", bearerToken))
+                    .andExpect(status().isAccepted());
+
+            awaitAnalysisFailed();
+            assertThat(jdbc.queryForObject("SELECT error_code FROM analysis WHERE user_id = ?", String.class,
+                    user.getId())).isEqualTo("AI_BUSY");
+        } finally {
+            hikari.setConnectionTimeout(originalTimeout);
+            for (Connection connection : held) {
+                connection.close();
+            }
+        }
 
         awaitQueuedWorkRan(queued);
     }
@@ -131,7 +173,8 @@ class BoundedQueuesTest extends AnalysisTestSupport {
                 .contentType(MediaType.APPLICATION_JSON).content("{\"jobId\":\"job\"}"))
                 .andExpect(status().isAccepted());
 
-        assertThat(jobRow()).containsEntry("comparison_status", "FAILED")
+        await().atMost(Duration.ofSeconds(5)).until(() -> "FAILED".equals(jobRow().get("comparison_status")));
+        assertThat(jobRow())
                 .containsEntry("comparison_error_code", "AI_BUSY").containsEntry("comparison_retryable", true)
                 .containsEntry("comparison_lease_token", null);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM usage_record", Integer.class)).isZero();

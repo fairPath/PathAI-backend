@@ -58,7 +58,7 @@ public interface AnalysisRepository extends JpaRepository<Analysis, UUID> {
 
     /**
      * PENDING → FAILED with an error code: the work was never started (the pool was full).
-     * AiPools calls it in a new transaction, since its caller runs after commit.
+     * AiPools calls it on the maintenance scheduler, never on the request's thread.
      */
     default int failPending(UUID id, String errorCode) {
         return markFailed(id, errorCode, Status.PENDING, Status.FAILED);

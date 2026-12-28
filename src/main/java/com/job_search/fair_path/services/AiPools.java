@@ -9,17 +9,17 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
+
+import com.job_search.fair_path.config.MaintenanceConfiguration;
 
 /**
  * The only way to start user-triggered AI work (rule 14). After commit, a feature's listener hands
  * its work here: it goes onto that feature's pool, or, when the pool's queue is full, {@code failBusy}
  * marks the row FAILED with AI_BUSY so the user's next poll sees it and can retry.
  *
- * The busy write runs in a new transaction: the listener runs after commit, while the committed
- * transaction is still bound to the thread, and a write joining it would never be saved.
+ * The busy write runs on the maintenance scheduler, never on the caller's thread: the listener runs
+ * after commit but before Spring releases the request's connection, so writing there would need a
+ * second connection while holding the first, and could wait on itself when the datasource pool is full.
  */
 @Component
 public class AiPools {
@@ -27,14 +27,14 @@ public class AiPools {
 
     private final TaskExecutor analysisPool;
     private final TaskExecutor comparisonPool;
-    private final TransactionTemplate newTransaction;
+    private final TaskExecutor maintenanceScheduler;
 
     public AiPools(@Qualifier("analysisExecutor") TaskExecutor analysisPool,
-            @Qualifier("comparisonExecutor") TaskExecutor comparisonPool, PlatformTransactionManager transactions) {
+            @Qualifier("comparisonExecutor") TaskExecutor comparisonPool,
+            @Qualifier(MaintenanceConfiguration.SCHEDULER) TaskExecutor maintenanceScheduler) {
         this.analysisPool = analysisPool;
         this.comparisonPool = comparisonPool;
-        this.newTransaction = new TransactionTemplate(transactions);
-        this.newTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.maintenanceScheduler = maintenanceScheduler;
     }
 
     /** {@code failBusy} returns whether it failed the row (false: the row had already moved on). */
@@ -54,16 +54,24 @@ public class AiPools {
             // Never throw from here: the caller runs after commit.
             log.warn("AI pool full, failing the row as busy feature={} correlation_id={}", feature, id);
             try {
-                Boolean failed = newTransaction.execute(status -> failBusy.getAsBoolean());
-                if (!Boolean.TRUE.equals(failed)) {
-                    log.warn("Busy failure discarded, the row is no longer PENDING feature={} correlation_id={}",
-                            feature, id);
-                }
-            } catch (RuntimeException error) {
-                // e.g. the database is down; the sweep times the row out later.
-                log.error("Could not mark the row busy feature={} correlation_id={} error_type={}", feature, id,
-                        error.getClass().getSimpleName());
+                maintenanceScheduler.execute(() -> markBusy(feature, id, failBusy));
+            } catch (TaskRejectedException shuttingDown) {
+                // The sweep times the row out later.
+                log.error("Could not hand off the busy write feature={} correlation_id={}", feature, id);
             }
+        }
+    }
+
+    private void markBusy(String feature, UUID id, BooleanSupplier failBusy) {
+        try {
+            if (!failBusy.getAsBoolean()) {
+                log.warn("Busy failure discarded, the row is no longer PENDING feature={} correlation_id={}",
+                        feature, id);
+            }
+        } catch (RuntimeException error) {
+            // e.g. the database is down; the sweep times the row out later.
+            log.error("Could not mark the row busy feature={} correlation_id={} error_type={}", feature, id,
+                    error.getClass().getSimpleName());
         }
     }
 }

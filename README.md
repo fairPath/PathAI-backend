@@ -176,7 +176,7 @@ Click (Analyze / Check match)
   └─ save the row PENDING + publish an event ─── commit
        └─ AFTER_COMMIT listener ─── AiPools.submitAnalysis / submitComparison
             ├─ pool has room → pool thread: claim (PROCESSING or a lease) → AiRequestExecution.call → guarded result
-            └─ pool full     → row FAILED / AI_BUSY at once, in a new transaction
+            └─ pool full     → row FAILED / AI_BUSY at once, written on maintenanceScheduler
 
 maintenanceScheduler (one thread per scheduled job)
   └─ SweepConfiguration.poll()   at startup, then every fairpath.maintenance.sweep-interval (1 min)
