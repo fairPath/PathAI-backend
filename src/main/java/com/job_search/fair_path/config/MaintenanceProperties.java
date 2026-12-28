@@ -9,6 +9,6 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  */
 @ConfigurationProperties("fairpath.maintenance")
 public record MaintenanceProperties(
-        /** One thread per scheduled job: the sweep, account deletion and Daily Job Match. */
-        @DefaultValue("3") int schedulerThreads) {
+        /** One thread per scheduled job: the sweep, account deletion, and Daily Job Match's poll and catalog refresh. */
+        @DefaultValue("4") int schedulerThreads) {
 }

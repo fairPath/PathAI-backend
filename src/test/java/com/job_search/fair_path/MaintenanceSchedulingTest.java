@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -32,7 +33,7 @@ import com.job_search.fair_path.services.StaleWorkSweeper;
 
 /**
  * The only tests that run real scheduling. A small context with just the scheduler,
- * the sweep job, the deletion poll and the Daily Job Match poll (workers mocked):
+ * the sweep job, the deletion poll, and the Daily Job Match poll and catalog refresh (workers mocked):
  * no Spring Boot context, no database.
  */
 class MaintenanceSchedulingTest {
@@ -52,18 +53,22 @@ class MaintenanceSchedulingTest {
     // Daily Job Match stays off unless a test passes fairpath.daily-job-match.scheduling-enabled=true.
     private AnnotationConfigApplicationContext context(StaleWorkSweeper sweeper, AccountDeletionWorker worker,
             DailyJobMatchService dailyJobMatch, String... properties) {
+        return context(sweeper, worker, dailyJobMatch, mock(DailyMatchInventory.class), properties);
+    }
+
+    private AnnotationConfigApplicationContext context(StaleWorkSweeper sweeper, AccountDeletionWorker worker,
+            DailyJobMatchService dailyJobMatch, DailyMatchInventory inventory, String... properties) {
         var context = new AnnotationConfigApplicationContext();
         TestPropertyValues.of("fairpath.maintenance.sweep-interval=20ms",
                 "fairpath.account-deletion.scheduling-enabled=true",
                 "fairpath.account-deletion.poll-interval=20ms",
                 "fairpath.daily-job-match.poll-interval=20ms",
-                // Needed by DailyJobMatchConfiguration's catalog job and worker pool; the catalog job is mocked.
-                "fairpath.daily-job-match.catalog-poll-interval=1h",
+                "fairpath.daily-job-match.catalog-poll-interval=20ms",
                 "fairpath.daily-job-match.worker-threads=1").and(properties).applyTo(context);
         context.registerBean(StaleWorkSweeper.class, () -> sweeper);
         context.registerBean(AccountDeletionWorker.class, () -> worker);
         context.registerBean(DailyJobMatchService.class, () -> dailyJobMatch);
-        context.registerBean(DailyMatchInventory.class, () -> mock(DailyMatchInventory.class));
+        context.registerBean(DailyMatchInventory.class, () -> inventory);
         context.register(Config.class);
         context.refresh();
         return context;
@@ -108,14 +113,24 @@ class MaintenanceSchedulingTest {
     @Test
     void dailyJobMatchRunsOnTheSharedSchedulerWhenEnabled() {
         var dailyJobMatch = mock(DailyJobMatchService.class);
-        var threads = new CopyOnWriteArrayList<String>();
-        doAnswer(call -> threads.add(Thread.currentThread().getName())).when(dailyJobMatch).expirePendingDeliveries();
+        var inventory = mock(DailyMatchInventory.class);
+        var pollThreads = new CopyOnWriteArrayList<String>();
+        var catalogThreads = new CopyOnWriteArrayList<String>();
+        doAnswer(call -> {
+            pollThreads.add(Thread.currentThread().getName());
+            return null;
+        }).when(dailyJobMatch).expirePendingDeliveries();
+        doAnswer(call -> {
+            catalogThreads.add(Thread.currentThread().getName());
+            return null;
+        }).when(inventory).refreshWhenDue();
 
         try (var context = context(mock(StaleWorkSweeper.class), mock(AccountDeletionWorker.class), dailyJobMatch,
-                "fairpath.daily-job-match.scheduling-enabled=true")) {
-            await().atMost(Duration.ofSeconds(5)).until(() -> threads.size() >= 2);
+                inventory, "fairpath.daily-job-match.scheduling-enabled=true")) {
+            await().atMost(Duration.ofSeconds(5)).until(() -> pollThreads.size() >= 2 && catalogThreads.size() >= 2);
         }
-        assertThat(threads).allMatch(name -> name.startsWith("maintenance-"));
+        assertThat(pollThreads).allMatch(name -> name.startsWith("maintenance-"));
+        assertThat(catalogThreads).allMatch(name -> name.startsWith("maintenance-"));
     }
 
     @Test
@@ -132,28 +147,27 @@ class MaintenanceSchedulingTest {
     }
 
     /**
-     * Blocks two jobs at once. With fewer threads than jobs, the sweep would wait behind them,
-     * so this fails if the default thread count drops below one per job.
+     * Blocks every job but the sweep at once. With fewer threads than jobs, the sweep would wait
+     * behind them, so this fails if the default thread count drops below one per job.
      */
     @Test
-    void anEmailBlockedOnSmtpAndADeletionBlockedOnS3DoNotDelayTheSweep() throws Exception {
+    void aBlockedCatalogRefreshDeletionAndDailyJobMatchPollDoNotDelayTheSweep() throws Exception {
         var sweeper = mock(StaleWorkSweeper.class);
         var worker = mock(AccountDeletionWorker.class);
         var dailyJobMatch = mock(DailyJobMatchService.class);
-        var blocked = new CountDownLatch(2);
+        var inventory = mock(DailyMatchInventory.class);
+        var blocked = new CountDownLatch(3);
         var release = new CountDownLatch(1);
-        doAnswer(call -> {
+        Answer<Void> block = call -> {
             blocked.countDown();
             release.await(10, TimeUnit.SECONDS);
             return null;
-        }).when(worker).run();
-        doAnswer(call -> {
-            blocked.countDown();
-            release.await(10, TimeUnit.SECONDS);
-            return null;
-        }).when(dailyJobMatch).expirePendingDeliveries();
+        };
+        doAnswer(block).when(worker).run();
+        doAnswer(block).when(dailyJobMatch).expirePendingDeliveries();
+        doAnswer(block).when(inventory).refreshWhenDue();
 
-        try (var context = context(sweeper, worker, dailyJobMatch,
+        try (var context = context(sweeper, worker, dailyJobMatch, inventory,
                 "fairpath.daily-job-match.scheduling-enabled=true")) {
             assertThat(blocked.await(5, TimeUnit.SECONDS)).isTrue();
             org.mockito.Mockito.clearInvocations(sweeper);

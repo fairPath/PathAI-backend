@@ -9,7 +9,6 @@ import org.springframework.core.task.TaskRejectedException;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 @Configuration
@@ -37,17 +36,9 @@ public class DailyJobMatchConfiguration {
     }
 
     @Scheduled(fixedDelayString = "${fairpath.daily-job-match.catalog-poll-interval}",
-            scheduler = "dailyJobMatchCatalogScheduler")
+            scheduler = MaintenanceConfiguration.SCHEDULER)
     public void refreshCatalog() {
         inventory.refreshWhenDue();
-    }
-
-    @Bean
-    ThreadPoolTaskScheduler dailyJobMatchCatalogScheduler() {
-        var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("daily-job-match-catalog-");
-        return scheduler;
     }
 
     @Bean

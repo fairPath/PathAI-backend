@@ -216,8 +216,9 @@ shows the sum and says which setting to change.
 | Examples | Analysis, job comparison | the sweep, account deletion, Daily Job Match |
 | Adding one | a pool in `AiPoolConfiguration`, a `submit…` method in `AiPools`, and an `XSweepTarget` | an `XConfiguration` method, and `fairpath.maintenance.scheduler-threads` + 1 |
 
-Scheduled jobs today: `SweepConfiguration.poll()` (1 min), `AccountDeletionConfiguration.poll()` (2 s)
-and `DailyJobMatchConfiguration.poll()` (2 s), so `scheduler-threads=3`.
+Scheduled jobs today: `SweepConfiguration.poll()` (1 min), `AccountDeletionConfiguration.poll()` (2 s),
+`DailyJobMatchConfiguration.poll()` (2 s) and `DailyJobMatchConfiguration.refreshCatalog()` (1 min),
+so `scheduler-threads=4`.
 
 ## Running tests
 
@@ -336,8 +337,9 @@ Changing the list starts a new catalog scope.
 Keep `FAIRPATH_DAILY_JOB_MATCH_SCHEDULING_ENABLED=false` in local environments attached
 to shared Supabase. Enable it on the deployment responsible for sending mail and set
 `env` to the public frontend origin so email links open the deployed Settings page.
-The poller runs on the shared `maintenanceScheduler` with its own thread, so a slow SMTP
-send does not delay the sweep or account deletion.
+The poll and the catalog refresh run on the shared `maintenanceScheduler`, which has one thread per
+scheduled job, so a refresh that takes minutes does not delay the sweep or account deletion. Emails
+are sent on the separate `dailyJobMatchExecutor`, so a slow SMTP send holds no scheduler thread.
 
 #### 2026-12-09: Catalog-triggered Daily Job Match (backend PR #46)
 
