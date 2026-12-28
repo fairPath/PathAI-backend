@@ -10,7 +10,7 @@ import com.job_search.fair_path.config.ComparisonProperties;
 
 /**
  * PENDING comparisons whose lease expired (the lease is the processing threshold), and PENDING
- * ones with no lease older than the pending threshold, measured from updated_at: their
+ * ones with no lease older than the pending threshold, measured from the request: their
  * after-commit event was lost. The SQL is JobComparisonQueue.timeOutStale.
  */
 @Component
@@ -31,8 +31,9 @@ public class ComparisonSweepTarget implements SweepTarget {
     @Override public int poolThreads() { return pools.comparisonThreads(); }
     @Override public int poolQueueCapacity() { return pools.comparisonQueueCapacity(); }
 
+    /** {@code now} is unused: comparison timestamps are written, and judged, by the database clock. */
     @Override
     public int sweep(Instant now) {
-        return queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, now.minus(pendingStaleAfter())).size();
+        return queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, pendingStaleAfter()).size();
     }
 }

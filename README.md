@@ -189,10 +189,11 @@ maintenanceScheduler (one thread per scheduled job)
 |---|---|---|---|---|
 | Analysis | `PENDING` too long | `created_at` | `fairpath.analysis.pending-stale-after` (10 min) | `ANALYSIS_TIMED_OUT` |
 | Analysis | `PROCESSING` too long | `started_at` | `fairpath.analysis.processing-stale-after` (5 min) | `ANALYSIS_TIMED_OUT` |
-| Comparison | `PENDING` with no lease too long | `updated_at` ¹ | `fairpath.comparison.pending-stale-after` (10 min) | `COMPARISON_TIMED_OUT` |
+| Comparison | `PENDING` with no lease too long | `comparison_next_attempt_at` ¹ | `fairpath.comparison.pending-stale-after` (10 min) | `COMPARISON_TIMED_OUT` |
 | Comparison | lease expired | `comparison_lease_until` | `fairpath.comparison.processing-stale-after` (300 s, the lease length) | `COMPARISON_TIMED_OUT` |
 
-¹ Any update to the saved job restarts this clock. That can only make the sweep later, never earlier.
+¹ Set when the comparison is requested, so editing the saved job doesn't restart the wait. Older rows
+without it fall back to `updated_at`. The database clock judges both comparison rows.
 
 **Boot checks.** Spring refuses to start if a `processing-stale-after` doesn't outlast the
 slowest real call (2 × `read-timeout` + `retry-delay` = 245 s), or a `pending-stale-after`

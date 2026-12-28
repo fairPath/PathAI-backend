@@ -15,7 +15,7 @@ import com.job_search.fair_path.config.AiServiceProperties;
 /**
  * Runs every SweepTarget, each in its own transaction, so one failing target
  * neither stops nor rolls back the others. Idempotent, threshold-based and
- * clocked by the injected Clock (comparison leases by the database clock).
+ * clocked by the injected Clock (comparisons by the database clock).
  * Logs the target name and count only, never rows.
  *
  * Refuses to be built when a target's processing threshold does not outlast the

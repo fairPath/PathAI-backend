@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -26,7 +27,10 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.ResultMatcher;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import com.job_search.fair_path.config.AiServiceProperties;
@@ -36,8 +40,8 @@ import com.job_search.fair_path.repository.AnalysisRepository;
 import com.job_search.fair_path.support.AnalysisTestSupport;
 
 /**
- * The stranded-work sweep against real Postgres. Time is the test clock: nothing waits. Comparison
- * leases follow the database clock instead, so a test ends one with expireLease.
+ * The stranded-work sweep against real Postgres. Time is the test clock: nothing waits. Comparisons
+ * follow the database clock instead, so a test ages one with expireLease or requestedAgo.
  * Defaults under test: Analysis pending 10 min / processing 5 min, comparison pending 10 min / lease 5 min.
  */
 class StaleWorkSweeperTest extends AnalysisTestSupport {
@@ -98,6 +102,16 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
     private void expireLease(UUID id) {
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'"
                 + " WHERE id = ?", id);
+    }
+
+    private void requestedAgo(UUID id, Duration waited) {
+        jdbc.update("UPDATE saved_jobs SET comparison_next_attempt_at ="
+                + " CURRENT_TIMESTAMP - INTERVAL '1 millisecond' * ? WHERE id = ?", waited.toMillis(), id);
+    }
+
+    private void postJson(String path, String body, ResultMatcher expected) throws Exception {
+        mockMvc.perform(MockMvcRequestBuilders.post(path).header("Authorization", bearerToken)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(expected);
     }
 
     private Map<String, Object> analysisRow(UUID id) {
@@ -171,13 +185,13 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
         UUID done = savedJob("COMPLETED", clock.instant().minus(Duration.ofHours(1)), null);
 
         expireLease(expired);
-        clock.advance(Duration.ofMinutes(6));
+        requestedAgo(lost, Duration.ofMinutes(6));
         sweeper.sweep();
         assertThat(jobRow(expired)).containsEntry("comparison_status", "FAILED")
                 .containsEntry("comparison_error_code", "COMPARISON_TIMED_OUT").containsEntry("comparison_retryable", true);
         assertThat(jobRow(lost)).containsEntry("comparison_status", "PENDING");
 
-        clock.advance(Duration.ofMinutes(5));
+        requestedAgo(lost, Duration.ofMinutes(11));
         sweeper.sweep();
         assertThat(jobRow(lost)).containsEntry("comparison_status", "FAILED")
                 .containsEntry("comparison_error_code", "COMPARISON_TIMED_OUT");
@@ -185,12 +199,44 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
     }
 
     @Test
-    void anAppClockRunningFastDoesNotEndALeaseTheDatabaseStillConsidersValid() {
-        UUID leased = savedJob("PENDING", clock.instant(), clock.instant().plus(Duration.ofMinutes(5)));
+    void editingTheJobDoesNotRestartTheWaitOfALostComparison() throws Exception {
+        // The worker is stubbed (IntegrationTestBase), so the request's event is lost.
+        String job = "{\"jobId\":\"edited\",\"title\":\"%s\",\"jobDescription\":\"Java and Go\"}";
+        postJson("/saved-jobs/prepare", job.formatted("Engineer"), status().isOk());
+        postJson("/saved-jobs/compare", "{\"jobId\":\"edited\"}", status().isAccepted());
+        UUID id = jdbc.queryForObject("SELECT id FROM saved_jobs WHERE job_id = 'edited' AND user_id = ?",
+                UUID.class, user.getId());
+        requestedAgo(id, Duration.ofMinutes(11));
 
-        clock.advance(Duration.ofMinutes(6));
+        postJson("/saved-jobs/prepare", job.formatted("Senior Engineer"), status().isOk());
+        assertThat(jobRow(id)).containsEntry("comparison_status", "PENDING");
+        sweeper.sweep();
+
+        assertThat(jobRow(id)).containsEntry("comparison_status", "FAILED")
+                .containsEntry("comparison_error_code", "COMPARISON_TIMED_OUT");
+    }
+
+    @Test
+    void aPendingComparisonWithNoRequestTimeFallsBackToUpdatedAt() {
+        UUID old = savedJob("PENDING", clock.instant().minus(Duration.ofMinutes(11)), null);
+        UUID fresh = savedJob("PENDING", clock.instant(), null);
+
+        sweeper.sweep();
+
+        assertThat(jobRow(old)).containsEntry("comparison_status", "FAILED");
+        assertThat(jobRow(fresh)).containsEntry("comparison_status", "PENDING");
+    }
+
+    @Test
+    void anAppClockRunningFastDoesNotEndWorkTheDatabaseStillConsidersLive() {
+        UUID leased = savedJob("PENDING", clock.instant(), clock.instant().plus(Duration.ofMinutes(5)));
+        UUID waiting = savedJob("PENDING", clock.instant(), null);
+        requestedAgo(waiting, Duration.ZERO);
+
+        clock.advance(Duration.ofMinutes(11));
         sweeper.sweep();
         assertThat(jobRow(leased)).containsEntry("comparison_status", "PENDING");
+        assertThat(jobRow(waiting)).containsEntry("comparison_status", "PENDING");
 
         expireLease(leased);
         sweeper.sweep();
@@ -208,6 +254,7 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
         });
         var runner = new StaleWorkSweeper(List.of(failing, comparisonTarget), transactions, clock, aiProperties);
 
+        requestedAgo(lost, Duration.ofMinutes(11));
         clock.advance(Duration.ofMinutes(11));
         runner.sweep();
 
@@ -228,6 +275,8 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
         UUID freeAnalysis = analysis(otherUser(), "PENDING", clock.instant(), null);
         UUID lockedJob = savedJob("PENDING", clock.instant(), null);
         UUID freeJob = savedJob("PENDING", clock.instant(), null);
+        requestedAgo(lockedJob, Duration.ofMinutes(11));
+        requestedAgo(freeJob, Duration.ofMinutes(11));
         clock.advance(Duration.ofMinutes(11));
 
         try (Connection other = dataSource.getConnection()) {
@@ -360,6 +409,7 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
         assertThat(analysisRow(processing)).containsEntry("status", "PROCESSING");
 
         expireLease(lostLease);
+        requestedAgo(lostEvent, Duration.ofMinutes(6));
         clock.advance(Duration.ofMinutes(6)); // past processing-stale-after, before pending-stale-after
         sweeper.sweep();
         assertThat(analysisRow(processing)).containsEntry("status", "FAILED");
@@ -367,6 +417,7 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
         assertThat(analysisRow(pending)).containsEntry("status", "PENDING");
         assertThat(jobRow(lostEvent)).containsEntry("comparison_status", "PENDING");
 
+        requestedAgo(lostEvent, Duration.ofMinutes(11));
         clock.advance(Duration.ofMinutes(5)); // past pending-stale-after
         sweeper.sweep();
         assertThat(analysisRow(pending)).containsEntry("error_code", "ANALYSIS_TIMED_OUT");

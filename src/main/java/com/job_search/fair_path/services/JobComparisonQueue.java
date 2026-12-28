@@ -2,6 +2,7 @@ package com.job_search.fair_path.services;
 
 import com.job_search.fair_path.exceptions.ComparisonFailure;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.sql.Timestamp;
 import java.util.List;
@@ -119,14 +120,17 @@ public class JobComparisonQueue {
 
     /**
      * The sweep's guarded update: PENDING rows whose lease has expired, and PENDING rows
-     * with no lease whose updated_at is before {@code pendingBefore} (their after-commit event was
+     * with no lease requested at least {@code pendingStaleAfter} ago (their after-commit event was
      * lost), become FAILED with {@code errorCode}. Returns the ids swept. A row locked by another
      * transaction is skipped, so it can't hold up the sweep; the next pass picks it up.
      *
-     * The database clock judges the lease, as in claim and complete, so an app host whose clock runs
-     * fast can't end a live one. {@code pendingBefore} still comes from the app Clock.
+     * The wait is measured from comparison_next_attempt_at, set when the comparison is requested:
+     * updated_at also moves when the job itself is edited, so it is only the fallback for older rows.
+     *
+     * The database clock judges both, as in claim and complete, so an app host whose clock runs fast
+     * can't end live work.
      */
-    public List<UUID> timeOutStale(String errorCode, Instant pendingBefore) {
+    public List<UUID> timeOutStale(String errorCode, Duration pendingStaleAfter) {
         return jdbc.queryForList("""
                 UPDATE saved_jobs SET comparison_status = 'FAILED', comparison_error_code = ?,
                     comparison_retryable = TRUE, comparison_lease_token = NULL,
@@ -135,10 +139,12 @@ public class JobComparisonQueue {
                     SELECT id FROM saved_jobs
                     WHERE comparison_status = 'PENDING'
                         AND ((comparison_lease_until IS NOT NULL AND comparison_lease_until <= CURRENT_TIMESTAMP)
-                            OR (comparison_lease_until IS NULL AND updated_at <= ?))
+                            OR (comparison_lease_until IS NULL
+                                AND COALESCE(comparison_next_attempt_at, updated_at)
+                                    <= CURRENT_TIMESTAMP - INTERVAL '1 millisecond' * ?))
                     FOR UPDATE SKIP LOCKED
                 )
                 RETURNING id
-                """, UUID.class, errorCode, Timestamp.from(pendingBefore));
+                """, UUID.class, errorCode, pendingStaleAfter.toMillis());
     }
 }

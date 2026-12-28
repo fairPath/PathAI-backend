@@ -194,7 +194,7 @@ class BoundedQueuesTest extends AnalysisTestSupport {
         jdbc.update("""
                 INSERT INTO saved_jobs (id, user_id, job_id, resume_id, comparison_status, updated_at)
                 VALUES (?, ?, 'job', ?, 'PENDING', ?)
-                """, job, user.getId(), resume.getId(), Timestamp.from(clock.instant()));
+                """, job, user.getId(), resume.getId(), Timestamp.from(clock.instant().minus(Duration.ofMinutes(11))));
 
         clock.advance(Duration.ofMinutes(11));
         maintenanceScheduler.submit(sweeper::sweep).get(5, TimeUnit.SECONDS);

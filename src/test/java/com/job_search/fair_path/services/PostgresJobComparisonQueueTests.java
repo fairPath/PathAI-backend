@@ -95,7 +95,7 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
         var first = queue.claim().orElseThrow();
         assertTrue(queue.claim().isEmpty());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
-        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Instant.now().minus(Duration.ofMinutes(10))).size());
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Duration.ofMinutes(10)).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
         assertFalse(queue.complete(first, result));
@@ -188,7 +188,7 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
     void processDeathOnLastAttemptEventuallyBecomesFailed() {
         assertEquals(1, queue.claim().orElseThrow().attempt());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
-        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Instant.now().minus(Duration.ofMinutes(10))).size());
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Duration.ofMinutes(10)).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
     }
