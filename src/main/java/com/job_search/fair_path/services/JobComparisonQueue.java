@@ -120,7 +120,8 @@ public class JobComparisonQueue {
     /**
      * The sweep's guarded update: PENDING rows whose lease expired by {@code now}, and PENDING rows
      * with no lease whose updated_at is before {@code pendingBefore} (their after-commit event was
-     * lost), become FAILED with {@code errorCode}. Returns the ids swept.
+     * lost), become FAILED with {@code errorCode}. Returns the ids swept. A row locked by another
+     * transaction is skipped, so it can't hold up the sweep; the next pass picks it up.
      *
      * Time note: the lease and updated_at are written by the database (CURRENT_TIMESTAMP), while
      * {@code now} comes from the app Clock (so tests can move it) and also stamps updated_at here.
@@ -132,9 +133,13 @@ public class JobComparisonQueue {
                 UPDATE saved_jobs SET comparison_status = 'FAILED', comparison_error_code = ?,
                     comparison_retryable = TRUE, comparison_lease_token = NULL,
                     comparison_lease_until = NULL, updated_at = ?
-                WHERE comparison_status = 'PENDING'
-                    AND ((comparison_lease_until IS NOT NULL AND comparison_lease_until <= ?)
-                        OR (comparison_lease_until IS NULL AND updated_at <= ?))
+                WHERE id IN (
+                    SELECT id FROM saved_jobs
+                    WHERE comparison_status = 'PENDING'
+                        AND ((comparison_lease_until IS NOT NULL AND comparison_lease_until <= ?)
+                            OR (comparison_lease_until IS NULL AND updated_at <= ?))
+                    FOR UPDATE SKIP LOCKED
+                )
                 RETURNING id
                 """, UUID.class, errorCode, Timestamp.from(now), Timestamp.from(now), Timestamp.from(pendingBefore));
     }

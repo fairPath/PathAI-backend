@@ -10,13 +10,19 @@ import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.ToIntFunction;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +43,7 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
 
     @Autowired StaleWorkSweeper sweeper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired DataSource dataSource;
     @Autowired PlatformTransactionManager transactions;
     @Autowired AnalysisRepository analyses;
     @Autowired AiServiceProperties aiProperties;
@@ -185,6 +192,46 @@ class StaleWorkSweeperTest extends AnalysisTestSupport {
 
         assertThat(analysisRow(id)).containsEntry("status", "PENDING").containsEntry("error_code", null);
         assertThat(jobRow(lost)).containsEntry("comparison_status", "FAILED");
+    }
+
+    private static void lockRow(Connection connection, String table, UUID id) throws SQLException {
+        try (var lock = connection.prepareStatement("SELECT id FROM " + table + " WHERE id = ? FOR UPDATE")) {
+            lock.setObject(1, id);
+            assertThat(lock.executeQuery().next()).isTrue();
+        }
+    }
+
+    @Test
+    void aLockedRowIsSkippedWhileTheRestOfBothTargetsRecoverAndIsSweptOnceFree() throws Exception {
+        UUID lockedAnalysis = analysis(user, "PENDING", clock.instant(), null);
+        UUID freeAnalysis = analysis(otherUser(), "PENDING", clock.instant(), null);
+        UUID lockedJob = savedJob("PENDING", clock.instant(), null);
+        UUID freeJob = savedJob("PENDING", clock.instant(), null);
+        clock.advance(Duration.ofMinutes(11));
+
+        try (Connection other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try {
+                lockRow(other, "analysis", lockedAnalysis);
+                lockRow(other, "saved_jobs", lockedJob);
+
+                // On its own thread with a limit: a sweep that waits for the lock fails here, it doesn't hang the build.
+                CompletableFuture.runAsync(sweeper::sweep).get(5, TimeUnit.SECONDS);
+
+                assertThat(analysisRow(freeAnalysis)).containsEntry("status", "FAILED");
+                assertThat(jobRow(freeJob)).containsEntry("comparison_status", "FAILED");
+                assertThat(analysisRow(lockedAnalysis)).containsEntry("status", "PENDING");
+                assertThat(jobRow(lockedJob)).containsEntry("comparison_status", "PENDING");
+            } finally {
+                other.rollback();
+            }
+        }
+
+        sweeper.sweep();
+        assertThat(analysisRow(lockedAnalysis)).containsEntry("status", "FAILED")
+                .containsEntry("error_code", "ANALYSIS_TIMED_OUT");
+        assertThat(jobRow(lockedJob)).containsEntry("comparison_status", "FAILED")
+                .containsEntry("comparison_error_code", "COMPARISON_TIMED_OUT");
     }
 
     @Test

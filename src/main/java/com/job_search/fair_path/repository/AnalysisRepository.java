@@ -103,13 +103,18 @@ public interface AnalysisRepository extends JpaRepository<Analysis, UUID> {
     /**
      * The sweep's guarded update: PENDING rows created before {@code pendingBefore} and
      * PROCESSING rows started before {@code processingBefore} become FAILED with
-     * {@code errorCode}. Returns the ids swept.
+     * {@code errorCode}. Returns the ids swept. A row locked by another transaction is skipped, so
+     * it can't hold up the sweep; the next pass picks it up.
      */
     @Transactional
     @Query(value = """
             UPDATE analysis SET status = 'FAILED', error_code = :errorCode
-            WHERE (status = 'PENDING' AND created_at <= :pendingBefore)
-                OR (status = 'PROCESSING' AND started_at <= :processingBefore)
+            WHERE id IN (
+                SELECT id FROM analysis
+                WHERE (status = 'PENDING' AND created_at <= :pendingBefore)
+                    OR (status = 'PROCESSING' AND started_at <= :processingBefore)
+                FOR UPDATE SKIP LOCKED
+            )
             RETURNING id
             """, nativeQuery = true)
     List<UUID> timeOutStale(@Param("errorCode") String errorCode, @Param("pendingBefore") Instant pendingBefore,
