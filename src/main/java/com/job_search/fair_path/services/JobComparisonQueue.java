@@ -39,7 +39,7 @@ public class JobComparisonQueue {
                 UPDATE saved_jobs AS job SET
                     comparison_request_id = COALESCE(job.comparison_request_id, ?),
                     comparison_lease_token = ?,
-                    comparison_lease_until = CURRENT_TIMESTAMP + INTERVAL '1 second' * ?,
+                    comparison_lease_until = CURRENT_TIMESTAMP + INTERVAL '1 millisecond' * ?,
                     comparison_attempts = COALESCE(job.comparison_attempts, 0) + 1
                 WHERE job.id = (
                     SELECT id FROM saved_jobs
@@ -64,7 +64,7 @@ public class JobComparisonQueue {
                         rs.getObject("comparison_lease_token", UUID.class), rs.getString("job_id"),
                         rs.getString("s3_key"), rs.getString("description"), rs.getInt("comparison_attempts"),
                         rs.getObject("resume_id", UUID.class), version == null ? null : version.toInstant());
-                }, UUID.randomUUID(), UUID.randomUUID(), limits.processingStaleAfter().toSeconds(), requestId, requestId).stream().findFirst();
+                }, UUID.randomUUID(), UUID.randomUUID(), limits.processingStaleAfter().toMillis(), requestId, requestId).stream().findFirst();
     }
 
     public boolean complete(Task task, JobComparisonClient.Result result) throws JsonProcessingException {
