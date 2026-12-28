@@ -196,7 +196,8 @@ maintenanceScheduler (one thread per scheduled job)
 without it fall back to `updated_at`. The database clock judges both comparison rows.
 
 **Boot checks.** Spring refuses to start if a `processing-stale-after` doesn't outlast the
-slowest real call (2 × `read-timeout` + `retry-delay` = 245 s), or a `pending-stale-after`
+slowest real call (2 × `read-timeout` + `retry-delay` = 245 s; `read-timeout` limits a whole
+call, body included), or a `pending-stale-after`
 doesn't outlast a full queue (ceil(queue ÷ threads) × 245 s = 490 s for 16 ÷ 8). The message
 shows the sum and says which setting to change.
 

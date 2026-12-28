@@ -3,6 +3,7 @@ package com.job_search.fair_path.services;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
@@ -57,7 +58,7 @@ public final class AiServiceErrors {
     }
 
     public static boolean isTimeout(Throwable error) {
-        return hasCause(error, SocketTimeoutException.class);
+        return hasCause(error, HttpTimeoutException.class) || hasCause(error, SocketTimeoutException.class);
     }
 
     /** Analysis's existing manual-retry policy, shared with its DTO mapping. */
@@ -69,7 +70,8 @@ public final class AiServiceErrors {
     public static boolean isUnreachable(Throwable error) {
         var ai = aiException(error);
         if (ai != null) return ai.httpStatus() == 503 && !ai.hasEnvelope();
-        return hasCause(error, ConnectException.class);
+        // The JDK client gives a connect timeout a ConnectException cause; it is still a timeout.
+        return !isTimeout(error) && hasCause(error, ConnectException.class);
     }
 
     static boolean isRetryablePreparationFailure(Throwable error) {

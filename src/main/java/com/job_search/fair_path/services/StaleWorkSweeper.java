@@ -43,7 +43,10 @@ public class StaleWorkSweeper {
         }
     }
 
-    /** The original call, the one retry (the same count AiRequestExecution.call makes) and the wait between. */
+    /**
+     * The original call, the one retry (the same count AiRequestExecution.call makes) and the wait
+     * between. read-timeout limits each whole call (AiServiceClientConfiguration), so this is a real maximum.
+     */
     static Duration slowestRequest(AiServiceProperties ai) {
         return ai.readTimeout().multipliedBy(AiRequestExecution.CALLS_PER_REQUEST).plus(ai.retryDelay());
     }

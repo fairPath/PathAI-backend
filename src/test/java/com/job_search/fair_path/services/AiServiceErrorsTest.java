@@ -2,7 +2,9 @@ package com.job_search.fair_path.services;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.ConnectException;
 import java.net.SocketTimeoutException;
+import java.net.http.HttpConnectTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -64,6 +66,16 @@ class AiServiceErrorsTest {
         assertThat(AiServiceErrors.analysisErrorCode(error)).isEqualTo("ANALYSIS_TIMED_OUT");
         assertThat(AiServiceErrors.comparisonFailure(error, ID).errorCode()).isEqualTo("ANALYSIS_TIMED_OUT");
         assertThat(AiServiceErrors.comparisonFailure(error, ID).retryable()).isTrue();
+    }
+
+    @Test
+    void aConnectTimeoutIsATimeoutNotARetriedRefusal() {
+        // As the JDK client reports it: a timeout caused by a ConnectException.
+        var timeout = new HttpConnectTimeoutException("HTTP connect timed out");
+        timeout.initCause(new ConnectException("HTTP connect timed out"));
+        var error = new RestClientException("Synthetic wrapper", timeout);
+        assertThat(AiServiceErrors.isTimeout(error)).isTrue();
+        assertThat(AiServiceErrors.isUnreachable(error)).isFalse();
     }
 
     @Test
