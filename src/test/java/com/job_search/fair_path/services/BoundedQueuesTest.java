@@ -3,6 +3,7 @@ package com.job_search.fair_path.services;
 import static com.github.tomakehurst.wiremock.client.WireMock.anyRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -21,6 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import javax.sql.DataSource;
@@ -38,8 +40,8 @@ import com.job_search.fair_path.support.AnalysisTestSupport;
 import com.zaxxer.hikari.HikariDataSource;
 
 /**
- * A full pool queue fails the committed row with AI_BUSY, for both features. The write runs on the
- * maintenance scheduler, so the tests wait for it. The real pools are
+ * A full pool queue fails the committed row with AI_BUSY, for both features. The write runs on
+ * busyWriteExecutor, so the tests wait for it. The real pools are
  * saturated with latches (8 threads, 16 queued by default): nothing waits, and no AI call is made.
  */
 class BoundedQueuesTest extends AnalysisTestSupport {
@@ -47,7 +49,9 @@ class BoundedQueuesTest extends AnalysisTestSupport {
     @Autowired @Qualifier("analysisExecutor") ThreadPoolTaskExecutor analysisExecutor;
     @Autowired @Qualifier("comparisonExecutor") ThreadPoolTaskExecutor comparisonExecutor;
     @Autowired @Qualifier("maintenanceScheduler") ThreadPoolTaskScheduler maintenanceScheduler;
+    @Autowired @Qualifier("busyWriteExecutor") ThreadPoolTaskExecutor busyWriteExecutor;
     @Autowired StaleWorkSweeper sweeper;
+    @Autowired AiPools pools;
     @Autowired JdbcTemplate jdbc;
     @Autowired DataSource dataSource;
 
@@ -56,10 +60,10 @@ class BoundedQueuesTest extends AnalysisTestSupport {
 
     @AfterEach
     void releasePools() {
-        // Runs even when an assertion failed: free the threads, then wait until both pools are idle so the
+        // Runs even when an assertion failed: free the threads, then wait until the executors are idle so the
         // next test class sharing this context never starts behind this one's blocked or queued work.
         release.countDown();
-        for (var pool : List.of(analysisExecutor, comparisonExecutor)) {
+        for (var pool : List.of(analysisExecutor, comparisonExecutor, busyWriteExecutor)) {
             await().atMost(Duration.ofSeconds(10))
                     .until(() -> pool.getActiveCount() == 0 && pool.getQueueSize() == 0);
         }
@@ -203,5 +207,53 @@ class BoundedQueuesTest extends AnalysisTestSupport {
                 .isEqualTo("ANALYSIS_TIMED_OUT");
         assertThat(jdbc.queryForObject("SELECT comparison_error_code FROM saved_jobs WHERE id = ?", String.class, job))
                 .isEqualTo("COMPARISON_TIMED_OUT");
+    }
+
+    @Test
+    void stuckBusyWritesDoNotDelayTheSweep() throws Exception {
+        saturate(analysisExecutor, analysisExecutor::execute);
+        int writes = maintenanceScheduler.getScheduledThreadPoolExecutor().getCorePoolSize();
+        var writing = new CountDownLatch(1);
+        var written = new CountDownLatch(writes);
+        try {
+            // Each rejection's write hangs, as if waiting for a connection or a row lock.
+            for (int i = 0; i < writes; i++) {
+                pools.submitAnalysis(UUID.randomUUID(), () -> { }, () -> {
+                    writing.countDown();
+                    waitForRelease();
+                    written.countDown();
+                    return true;
+                });
+            }
+            assertThat(writing.await(5, TimeUnit.SECONDS)).isTrue();
+
+            maintenanceScheduler.submit(sweeper::sweep).get(5, TimeUnit.SECONDS);
+
+            assertThat(written.getCount()).isEqualTo(writes);
+        } finally {
+            release.countDown();
+            assertThat(written.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void aFullBusyWriteQueueDoesNotThrowToTheCaller() throws Exception {
+        saturate(analysisExecutor, analysisExecutor::execute);
+        // One write running and a full queue behind it, so the next one is rejected.
+        int accepted = busyWriteExecutor.getMaxPoolSize() + busyWriteExecutor.getQueueCapacity();
+        var writes = new AtomicInteger();
+        BooleanSupplier stuck = () -> {
+            waitForRelease();
+            writes.incrementAndGet();
+            return true;
+        };
+        for (int i = 0; i < accepted; i++) {
+            pools.submitAnalysis(UUID.randomUUID(), () -> { }, stuck);
+        }
+
+        assertThatCode(() -> pools.submitAnalysis(UUID.randomUUID(), () -> { }, stuck)).doesNotThrowAnyException();
+
+        release.countDown();
+        await().atMost(Duration.ofSeconds(5)).until(() -> writes.get() == accepted);
     }
 }

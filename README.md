@@ -108,7 +108,8 @@ Both Analysis and comparison start their work after commit through `AiPools`, on
 two independent bounded pools (`analysisExecutor`, `comparisonExecutor`): eight
 threads and sixteen waiting slots each by default, never a scheduler thread. Configure
 them with `fairpath.ai-pool.*`. A full pool fails the request at once with `AI_BUSY`
-(retryable). `AiRequestExecution.call` holds the shared one-retry policy. See
+(retryable). That write runs on the small `busyWriteExecutor`; if it is full too,
+the sweep times the row out. `AiRequestExecution.call` holds the shared one-retry policy. See
 [Stuck work recovery](#stuck-work-recovery).
 
 Each comparison claim resolves the latest ACTIVE resume and its live S3 key.
@@ -176,7 +177,7 @@ Click (Analyze / Check match)
   └─ save the row PENDING + publish an event ─── commit
        └─ AFTER_COMMIT listener ─── AiPools.submitAnalysis / submitComparison
             ├─ pool has room → pool thread: claim (PROCESSING or a lease) → AiRequestExecution.call → guarded result
-            └─ pool full     → row FAILED / AI_BUSY at once, written on maintenanceScheduler
+            └─ pool full     → row FAILED / AI_BUSY at once, written on busyWriteExecutor (1 thread, 100 waiting)
 
 maintenanceScheduler (one thread per scheduled job)
   └─ SweepConfiguration.poll()   at startup, then every fairpath.maintenance.sweep-interval (1 min)

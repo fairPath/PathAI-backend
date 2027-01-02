@@ -94,7 +94,7 @@ public class JobComparisonQueue {
     /**
      * Fails a row that was requested but never claimed (the pool's queue was full): guarded to PENDING
      * with no lease, scoped to the request id, so a claimed or already-finished row is left alone.
-     * AiPools calls it on the maintenance scheduler, never on the request's thread.
+     * AiPools calls it on busyWriteExecutor, never on the request's thread.
      */
     public boolean failPending(UUID requestId, ComparisonFailure failure) {
         return jdbc.update("""

@@ -10,16 +10,15 @@ import org.springframework.core.task.TaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.stereotype.Component;
 
-import com.job_search.fair_path.config.MaintenanceConfiguration;
-
 /**
  * The only way to start user-triggered AI work (rule 14). After commit, a feature's listener hands
  * its work here: it goes onto that feature's pool, or, when the pool's queue is full, {@code failBusy}
  * marks the row FAILED with AI_BUSY so the user's next poll sees it and can retry.
  *
- * The busy write runs on the maintenance scheduler, never on the caller's thread: the listener runs
+ * The busy write runs on busyWriteExecutor, never on the caller's thread: the listener runs
  * after commit but before Spring releases the request's connection, so writing there would need a
  * second connection while holding the first, and could wait on itself when the datasource pool is full.
+ * Nor on the maintenance scheduler: stuck writes would hold its threads and delay the scheduled jobs.
  */
 @Component
 public class AiPools {
@@ -27,14 +26,14 @@ public class AiPools {
 
     private final TaskExecutor analysisPool;
     private final TaskExecutor comparisonPool;
-    private final TaskExecutor maintenanceScheduler;
+    private final TaskExecutor busyWriteExecutor;
 
     public AiPools(@Qualifier("analysisExecutor") TaskExecutor analysisPool,
             @Qualifier("comparisonExecutor") TaskExecutor comparisonPool,
-            @Qualifier(MaintenanceConfiguration.SCHEDULER) TaskExecutor maintenanceScheduler) {
+            @Qualifier("busyWriteExecutor") TaskExecutor busyWriteExecutor) {
         this.analysisPool = analysisPool;
         this.comparisonPool = comparisonPool;
-        this.maintenanceScheduler = maintenanceScheduler;
+        this.busyWriteExecutor = busyWriteExecutor;
     }
 
     /** {@code failBusy} returns whether it failed the row (false: the row had already moved on). */
@@ -54,9 +53,9 @@ public class AiPools {
             // Never throw from here: the caller runs after commit.
             log.warn("AI pool full, failing the row as busy feature={} correlation_id={}", feature, id);
             try {
-                maintenanceScheduler.execute(() -> markBusy(feature, id, failBusy));
-            } catch (TaskRejectedException shuttingDown) {
-                // The sweep times the row out later.
+                busyWriteExecutor.execute(() -> markBusy(feature, id, failBusy));
+            } catch (TaskRejectedException rejected) {
+                // Its queue is full or the app is shutting down; the sweep times the row out later.
                 log.error("Could not hand off the busy write feature={} correlation_id={}", feature, id);
             }
         }
