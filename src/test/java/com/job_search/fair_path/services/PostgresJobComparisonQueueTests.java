@@ -4,6 +4,8 @@ import com.job_search.fair_path.exceptions.ComparisonFailure;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -14,9 +16,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.jdbc.JdbcConnectionDetails;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.job_search.fair_path.config.ComparisonProperties;
 import com.job_search.fair_path.support.IntegrationTestBase;
 
 /** Runs on the shared Testcontainers Postgres, in a separate random schema, never application rows. */
@@ -65,7 +70,8 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
                     updated_at timestamptz DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
-        queue = new JobComparisonQueue(jdbc, new ObjectMapper());
+        queue = new JobComparisonQueue(jdbc, new ObjectMapper(),
+                new ComparisonProperties(Duration.ofMinutes(10), Duration.ofSeconds(300)));
         id = UUID.randomUUID();
         requestId = UUID.randomUUID();
         insert(id, requestId);
@@ -89,9 +95,27 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
         var first = queue.claim().orElseThrow();
         assertTrue(queue.claim().isEmpty());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Duration.ofMinutes(10)).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
         assertFalse(queue.complete(first, result));
+    }
+
+    /** The boot check accepts 245.5 s, so the lease must last 245.5 s, not 245. */
+    @Test
+    void leaseKeepsTheFractionOfASecondTheBootCheckValidated() {
+        var fractional = new JobComparisonQueue(jdbc, new ObjectMapper(),
+                new ComparisonProperties(Duration.ofMinutes(10), Duration.ofMillis(245_500)));
+        // CURRENT_TIMESTAMP is fixed within a transaction, so the lease length can be read back exactly.
+        var transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        Long leaseMillis = transaction.execute(status -> {
+            fractional.claim().orElseThrow();
+            return jdbc.queryForObject("""
+                    SELECT CAST(EXTRACT(EPOCH FROM comparison_lease_until - CURRENT_TIMESTAMP) * 1000 AS bigint)
+                    FROM saved_jobs WHERE id = ?
+                    """, Long.class, id);
+        });
+        assertEquals(245_500L, leaseMillis);
     }
 
     @Test
@@ -164,6 +188,7 @@ class PostgresJobComparisonQueueTests extends IntegrationTestBase {
     void processDeathOnLastAttemptEventuallyBecomesFailed() {
         assertEquals(1, queue.claim().orElseThrow().attempt());
         jdbc.update("UPDATE saved_jobs SET comparison_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second'");
+        assertEquals(1, queue.timeOutStale(AiErrorCodes.COMPARISON_TIMED_OUT, Duration.ofMinutes(10)).size());
         assertTrue(queue.claim().isEmpty());
         assertEquals("FAILED", jdbc.queryForObject("SELECT comparison_status FROM saved_jobs", String.class));
     }

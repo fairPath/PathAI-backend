@@ -11,6 +11,7 @@ public record AiServiceProperties(
         String baseUrl,
         String internalToken,
         @DefaultValue("5s") Duration connectTimeout,
+        // The limit for one whole call: connect, headers and body.
         // Placeholder until hardening sets it from measured latency.
         @DefaultValue("120s") Duration readTimeout,
         // The wait before Analyze's single retry of a refused connection or a bare 503.

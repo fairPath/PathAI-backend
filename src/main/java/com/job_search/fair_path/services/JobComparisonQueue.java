@@ -2,49 +2,45 @@ package com.job_search.fair_path.services;
 
 import com.job_search.fair_path.exceptions.ComparisonFailure;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.sql.Timestamp;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.job_search.fair_path.config.ComparisonProperties;
 
 /** Claims commit before inference. Resolve the user's live resume on every attempt. */
 @Repository
 public class JobComparisonQueue {
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
-    @Value("${fairpath.comparison-worker.lease-seconds:300}")
-    private int leaseSeconds = 300;
+    /** processing-stale-after is the lease length: a claimed row still PENDING after it is stuck. */
+    private final ComparisonProperties limits;
 
     public record Task(UUID savedJobId, UUID requestId, UUID leaseToken, String jobId,
             String s3Key, String description, int attempt, UUID resumeId, Instant resumeUpdatedAt) {}
 
-    public JobComparisonQueue(JdbcTemplate jdbc, ObjectMapper mapper) {
+    public JobComparisonQueue(JdbcTemplate jdbc, ObjectMapper mapper, ComparisonProperties limits) {
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.limits = limits;
     }
 
     public Optional<Task> claim() { return claim(null); }
 
     public Optional<Task> claim(UUID requestId) {
-        jdbc.update("""
-                UPDATE saved_jobs SET comparison_status = 'FAILED', comparison_error_code = 'COMPARISON_TIMED_OUT',
-                    comparison_retryable = TRUE, comparison_lease_token = NULL,
-                    comparison_lease_until = NULL, updated_at = CURRENT_TIMESTAMP
-                WHERE comparison_status = 'PENDING'
-                    AND comparison_lease_until <= CURRENT_TIMESTAMP
-                """);
         return jdbc.query("""
                 UPDATE saved_jobs AS job SET
                     comparison_request_id = COALESCE(job.comparison_request_id, ?),
                     comparison_lease_token = ?,
-                    comparison_lease_until = CURRENT_TIMESTAMP + INTERVAL '1 second' * ?,
+                    comparison_lease_until = CURRENT_TIMESTAMP + INTERVAL '1 millisecond' * ?,
                     comparison_attempts = COALESCE(job.comparison_attempts, 0) + 1
                 WHERE job.id = (
                     SELECT id FROM saved_jobs
@@ -69,7 +65,7 @@ public class JobComparisonQueue {
                         rs.getObject("comparison_lease_token", UUID.class), rs.getString("job_id"),
                         rs.getString("s3_key"), rs.getString("description"), rs.getInt("comparison_attempts"),
                         rs.getObject("resume_id", UUID.class), version == null ? null : version.toInstant());
-                }, UUID.randomUUID(), UUID.randomUUID(), leaseSeconds, requestId, requestId).stream().findFirst();
+                }, UUID.randomUUID(), UUID.randomUUID(), limits.processingStaleAfter().toMillis(), requestId, requestId).stream().findFirst();
     }
 
     public boolean complete(Task task, JobComparisonClient.Result result) throws JsonProcessingException {
@@ -95,6 +91,21 @@ public class JobComparisonQueue {
                 Timestamp.from(task.resumeUpdatedAt()), task.s3Key()) == 1;
     }
 
+    /**
+     * Fails a row that was requested but never claimed (the pool's queue was full): guarded to PENDING
+     * with no lease, scoped to the request id, so a claimed or already-finished row is left alone.
+     * AiPools calls it on busyWriteExecutor, never on the request's thread.
+     */
+    public boolean failPending(UUID requestId, ComparisonFailure failure) {
+        return jdbc.update("""
+                UPDATE saved_jobs SET comparison_status = 'FAILED',
+                    comparison_error_code = ?, comparison_retryable = ?,
+                    comparison_next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE comparison_request_id = ? AND comparison_status = 'PENDING'
+                    AND comparison_lease_token IS NULL
+                """, failure.errorCode(), failure.retryable(), requestId) > 0;
+    }
+
     public void fail(Task task, ComparisonFailure failure) {
         jdbc.update("""
                 UPDATE saved_jobs SET comparison_status = 'FAILED',
@@ -105,5 +116,35 @@ public class JobComparisonQueue {
                     AND comparison_status = 'PENDING' AND comparison_lease_until > CURRENT_TIMESTAMP
                 """, failure.errorCode(), failure.retryable(),
                 task.savedJobId(), task.requestId(), task.leaseToken());
+    }
+
+    /**
+     * The sweep's guarded update: PENDING rows whose lease has expired, and PENDING rows
+     * with no lease requested at least {@code pendingStaleAfter} ago (their after-commit event was
+     * lost), become FAILED with {@code errorCode}. Returns the ids swept. A row locked by another
+     * transaction is skipped, so it can't hold up the sweep; the next pass picks it up.
+     *
+     * The wait is measured from comparison_next_attempt_at, set when the comparison is requested:
+     * updated_at also moves when the job itself is edited, so it is only the fallback for older rows.
+     *
+     * The database clock judges both, as in claim and complete, so an app host whose clock runs fast
+     * can't end live work.
+     */
+    public List<UUID> timeOutStale(String errorCode, Duration pendingStaleAfter) {
+        return jdbc.queryForList("""
+                UPDATE saved_jobs SET comparison_status = 'FAILED', comparison_error_code = ?,
+                    comparison_retryable = TRUE, comparison_lease_token = NULL,
+                    comparison_lease_until = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id IN (
+                    SELECT id FROM saved_jobs
+                    WHERE comparison_status = 'PENDING'
+                        AND ((comparison_lease_until IS NOT NULL AND comparison_lease_until <= CURRENT_TIMESTAMP)
+                            OR (comparison_lease_until IS NULL
+                                AND COALESCE(comparison_next_attempt_at, updated_at)
+                                    <= CURRENT_TIMESTAMP - INTERVAL '1 millisecond' * ?))
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING id
+                """, UUID.class, errorCode, pendingStaleAfter.toMillis());
     }
 }

@@ -9,7 +9,6 @@ import org.springframework.core.task.TaskRejectedException;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 @Configuration
@@ -26,8 +25,7 @@ public class DailyJobMatchConfiguration {
         this.workers = workers;
     }
 
-    // Move to maintenanceScheduler when fairPath-planning #59 introduces it.
-    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = "dailyJobMatchScheduler")
+    @Scheduled(fixedDelayString = "${fairpath.daily-job-match.poll-interval}", scheduler = MaintenanceConfiguration.SCHEDULER)
     public void poll() {
         service.expirePendingDeliveries();
         try {
@@ -38,17 +36,9 @@ public class DailyJobMatchConfiguration {
     }
 
     @Scheduled(fixedDelayString = "${fairpath.daily-job-match.catalog-poll-interval}",
-            scheduler = "dailyJobMatchCatalogScheduler")
+            scheduler = MaintenanceConfiguration.SCHEDULER)
     public void refreshCatalog() {
         inventory.refreshWhenDue();
-    }
-
-    @Bean
-    ThreadPoolTaskScheduler dailyJobMatchCatalogScheduler() {
-        var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("daily-job-match-catalog-");
-        return scheduler;
     }
 
     @Bean
@@ -60,13 +50,5 @@ public class DailyJobMatchConfiguration {
         executor.setQueueCapacity(0);
         executor.setThreadNamePrefix("daily-job-match-worker-");
         return executor;
-    }
-
-    @Bean
-    ThreadPoolTaskScheduler dailyJobMatchScheduler() {
-        var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("daily-job-match-");
-        return scheduler;
     }
 }
